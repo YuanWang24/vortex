@@ -249,6 +249,13 @@ public:
   ~Impl() {
     const char* env = std::getenv("VX_RTU_STATS");
     if (env == nullptr || env[0] == '\0') return;
+    
+    if (ttp_enabled_) {
+      std::fprintf(stderr, "[rtu-stats] ttp_issued=%llu ttp_completed=%llu\n",
+                   (unsigned long long)mem_engine_.prefetches_issued(),
+                   (unsigned long long)mem_engine_.prefetches_completed());
+    }
+
     const auto& p = perf_stats_;
     std::fprintf(stderr,
         "[rtu-stats] slots=%u ctx=%u merge=%u\n"
@@ -527,6 +534,12 @@ public:
     sv.base_line = cx.base_line;
     sv.byte_off  = cx.byte_off;
 
+    std::vector<uint64_t> candidates;
+    if (ttp_enabled_) {
+      sv.ttp_candidates = &candidates;
+      sv.ttp_previous_pops = cx.ttp_pops;
+    }
+
     PerfStats walk;   // cumulative over the replayed prefix
     LaneState result = s.lanes[cx.lane];
 #if VX_CFG_RTU_BVH_WIDTH == 0
@@ -534,6 +547,14 @@ public:
 #else
     WalkResult r = bvh4_walker_.walk_lane(s.req, cx.lane, sv, result, walk);
 #endif
+
+    if (ttp_enabled_) {
+      cx.ttp_pops = sv.ttp_pops;
+      for (uint64_t line : candidates) {
+        if (!sv.miss || line != sv.miss_line)
+          mem_engine_.enqueue_prefetch(line);
+      }
+    }
 
     uint32_t box     = uint32_t(walk.bvh_box_tests         - cx.chg_box);
     uint32_t tri     = uint32_t(walk.bvh_tri_tests         - cx.chg_tri);
@@ -771,6 +792,10 @@ private:
   Bvh4Walker           bvh4_walker_;
 #endif
   MemoryEngine         mem_engine_;
+  const bool ttp_enabled_ = [] {
+    const char* value = std::getenv("VX_RTU_TTP");
+    return value && std::strcmp(value, "1") == 0;
+  }();
   // Coherency gather: octant signature of the most recently promoted slot.
   uint8_t              last_signature_ = 0;
   uint32_t             rr_req_ = 0;   // request-channel rotation

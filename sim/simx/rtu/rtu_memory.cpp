@@ -13,6 +13,7 @@
 
 #include "rtu_memory.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -30,8 +31,25 @@ constexpr uint32_t kMshrEntries = VX_CFG_RTU_NUM_CTX;
 void MemoryEngine::reset() {
   mshr_.assign(kMshrEntries, Mshr{});
   pending_.clear();
+
+  // reset the prefetch queue and flag
+  prefetch_queue_.clear();
+  prefetch_pending_ = false;
+
   next_tag_ = 0;
   rr_ctx_   = 0;
+}
+
+// This function adds a prefetch to the queue.
+void MemoryEngine::enqueue_prefetch(uint64_t addr) {
+  constexpr size_t kQueueDepth = 16;
+  if (prefetch_queue_.size() == kQueueDepth) return;
+  if (std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr)
+      != prefetch_queue_.end()) return;
+  for (const auto& entry : mshr_) {
+    if (entry.valid && entry.addr == addr) return;
+  }
+  prefetch_queue_.push_back(addr);
 }
 
 void MemoryEngine::issue_memory() {
@@ -48,14 +66,11 @@ void MemoryEngine::issue_memory() {
       uint32_t idx = (rr_ctx_ + i) % nctx;
       if (contexts_[idx].state == CtxState::REQ) { leader = idx; break; }
     }
-    if (leader == nctx) break;   // nothing wants a line
-
-    const uint64_t addr = contexts_[leader].req_addr;
-    rr_ctx_ = (leader + 1) % nctx;
-
-    // The selected context is the whole group: concurrent requests for the same
-    // line are not coalesced, so a fetch never gains a second waiter.
-    std::vector<uint32_t> group{leader};
+    const bool prefetch = leader == nctx;
+    if (prefetch && (prefetch_pending_ || prefetch_queue_.empty())) break;
+    const uint64_t addr = prefetch ? prefetch_queue_.front()
+                                   : contexts_[leader].req_addr;
+    if (!prefetch) rr_ctx_ = (leader + 1) % nctx;
 
     // Allocate an entry and issue exactly one load for the whole group.
     uint32_t eidx = kMshrEntries;
@@ -66,14 +81,15 @@ void MemoryEngine::issue_memory() {
       // Table full: the group stays in REQ and retries. Back-pressure, not a
       // correctness issue — but it caps memory-level parallelism, which is the
       // whole cost of a shallow table.
-      ++perf_.mshr_full_stalls;
+      if (!prefetch) ++perf_.mshr_full_stalls;
       break;
     }
 
     Mshr& e = mshr_[eidx];
     e.valid = true;
     e.addr  = addr;
-    e.waiters = group;
+    assert(e.waiters.empty());
+    if (!prefetch) e.waiters.push_back(leader);
 
     uint32_t tag = next_tag_++;
     pending_[tag] = eidx;
@@ -86,8 +102,17 @@ void MemoryEngine::issue_memory() {
     m.uuid    = 0;
     port.send(m);
 
-    for (uint32_t c : group) contexts_[c].state = CtxState::WAIT;
-    ++perf_.mem_reads;
+    // track issued prefetches separatedly and move only the context that issued
+    // a demand request into WAIT
+    auto queued = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr);
+    if (queued != prefetch_queue_.end()) prefetch_queue_.erase(queued);
+    if (prefetch) {
+      prefetch_pending_ = true;
+      ++prefetches_issued_;
+    } else {
+      contexts_[leader].state = CtxState::WAIT;
+      ++perf_.mem_reads;
+    }
     issued_this_tick = true;
   }
 
@@ -108,6 +133,13 @@ void MemoryEngine::drain_mem_rsp() {
     Mshr& e = mshr_.at(it->second);
     pending_.erase(it);
 
+    // count the prefetch response and clear the in-flight flag without waking
+    // a traversal context
+    if (e.waiters.empty()) {
+      prefetch_pending_ = false;
+      ++prefetches_completed_;
+    }
+    
     for (uint32_t c : e.waiters) {
       Context& cx = contexts_.at(c);
       // A retired context waiting on a line means the group was formed from

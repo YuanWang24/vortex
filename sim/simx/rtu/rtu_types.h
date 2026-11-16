@@ -483,6 +483,12 @@ struct SceneView {
   uint32_t byte_off  = 0;   // scene base within that line
   bool     miss      = false;
   uint64_t miss_line = 0;
+
+  // Optional output from the replayed walk. Count every logical pop but
+  // emit candidates only for the suffix that the previous probe did not see.
+  std::vector<uint64_t>* ttp_candidates = nullptr;
+  uint64_t ttp_previous_pops = 0;
+  uint64_t ttp_pops = 0;
 };
 
 struct Context {
@@ -513,6 +519,8 @@ struct Context {
   // root, so the work of the newest step is the difference against these.
   uint64_t chg_box = 0, chg_tri = 0, chg_inst = 0, chg_restart = 0;
   uint64_t chg_nodes = 0, chg_leaves = 0;
+
+  uint64_t ttp_pops = 0;
 };
 
 // Shader queue entry. One per yielded (slot, lane). The

@@ -142,6 +142,7 @@ struct ShortStack {
     uint32_t off;
   };
   std::vector<Entry> entries;
+  unsigned pop_streak = 0;
   std::array<uint32_t, kLevels> path{};   // rank taken at each level
   bool     ovf      = false;   // a child was dropped since the walk (re)started
   uint32_t nd_lvl   = 0;       // the nearest dropped child
@@ -442,6 +443,7 @@ void walk_bvh4_subtree(SceneView& sv,
         // Farther children first, so the last one dropped is the nearest.
         for (uint32_t i = hit_count; i-- > dsc + 1; ) {
           if (ss.entries.size() < VX_CFG_RTU_STACK_DEPTH) {
+            ss.pop_streak = 0;
             ss.entries.push_back({lvl + 1, i, hits[i].offset});
           } else {
             ss.ovf     = true;
@@ -469,6 +471,24 @@ void walk_bvh4_subtree(SceneView& sv,
     ss.follow = false;
     const ShortStack::Entry e = ss.entries.back();
     ss.entries.pop_back();
+    
+    if (sv.ttp_candidates != nullptr) {
+      ss.pop_streak = std::min(ss.pop_streak + 1, 3u);
+      if (++sv.ttp_pops > sv.ttp_previous_pops) {
+        constexpr size_t distances[] = {0, 1, 2, 16};
+        const size_t count = std::min(distances[ss.pop_streak],
+                                      ss.entries.size() - stack_floor);
+        for (size_t i = 0; i < count; ++i) {
+          const auto& candidate = ss.entries[ss.entries.size() - 1 - i];
+          uint64_t pos = uint64_t(sv.byte_off) + candidate.off;
+          uint64_t line = sv.base_line
+                             + pos / VX_CFG_MEM_BLOCK_SIZE * VX_CFG_MEM_BLOCK_SIZE;
+          if (sv.lines->find(line) == sv.lines->end())
+            sv.ttp_candidates->push_back(line);
+        }
+      }
+    }
+    
     current = e.off;
     lvl     = e.lvl;
     ss.set_path(e.lvl, e.rank);
@@ -781,6 +801,7 @@ WalkResult Bvh4Walker::walk_lane(const RtuReq& req, uint32_t t, SceneView& sv,
     if (sv.miss) return {true, false};
     if (!ss.restart) break;
     ss.entries.clear();
+    ss.pop_streak = 0;
     ss.restart  = false;
     ss.ovf      = false;
     ss.follow   = true;

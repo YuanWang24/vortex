@@ -530,7 +530,7 @@ VX_CFG_NUM_RCACHES      = "expr: max(1, up($VX_CFG_NUM_RASTER_CORES / 4))"
 # Sized larger than rcache because BVH walks touch many more lines
 # per ray (root + a couple internals + leaf + tri data ≈ 5-8 lines
 # per primary ray; secondary rays reuse the upper-level set).
-VX_CFG_RTCACHE_SIZE      = 8192
+VX_CFG_RTCACHE_SIZE      = 256
 VX_CFG_RTCACHE_NUM_BANKS = 1
 VX_CFG_RTCACHE_NUM_WAYS  = 2
 VX_CFG_RTCACHE_CRSQ_SIZE = 2

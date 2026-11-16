@@ -29,6 +29,7 @@
 #define _VX_RTU_MEMORY_H_
 
 #include <cstdint>
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -49,6 +50,10 @@ public:
       perf_(perf) {}
 
   void reset();
+  
+  void enqueue_prefetch(uint64_t addr);
+  uint64_t prefetches_issued() const { return prefetches_issued_; }
+  uint64_t prefetches_completed() const { return prefetches_completed_; }
 
   // SELECT -> MSHR -> issue. At most one distinct line leaves the RTU
   // per port per tick.
@@ -76,8 +81,13 @@ private:
   // disabled each fetch still gets an entry, it just never gains a second
   // waiter, so one code path serves both.
   std::unordered_map<uint32_t, uint32_t> pending_;
+  std::deque<uint64_t> prefetch_queue_;
   uint32_t next_tag_ = 0;
   uint32_t rr_ctx_   = 0;   // SELECT rotation
+
+  bool prefetch_pending_ = false;
+  uint64_t prefetches_issued_ = 0;
+  uint64_t prefetches_completed_ = 0;
 };
 
 }}  // namespace vortex::rtu
