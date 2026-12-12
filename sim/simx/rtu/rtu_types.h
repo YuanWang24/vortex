@@ -477,7 +477,67 @@ struct Slot {
 // pulled, keyed by address. A read of a line it does not hold is a miss — the
 // walker reports it and stops, and the context fetches it. That is the whole
 // demand-fetch model: the walk itself discovers the fetch stream.
+struct ChildChoice {
+  uint64_t parent;
+  uint8_t child;
+};
+
+struct ChildHistory {
+  // Two low address bits are always zero for this packed BVH format.
+  static size_t index(uint64_t parent) {
+    uint64_t word = parent >> 2;
+    return (word ^ (word >> 6)) & 63;
+  }
+  struct Entry {
+    uint64_t parent = 0;
+    uint8_t child = 0;
+    bool valid = false;
+  };
+  std::array<Entry,64> entries{};
+  std::array<ChildChoice,4> fifo{};
+  size_t head = 0, pending = 0;
+  bool read_this_tick = false;
+  uint64_t reads = 0, tag_hits = 0, blocked_reads = 0, writes = 0, dropped_updates = 0;
+  uint64_t evaluated = 0, correct = 0, static_correct = 0, ranked_different = 0;
+
+  void start_tick() {
+    read_this_tick = false;
+    if (pending) {
+      const auto update = fifo[head];
+      entries[index(update.parent)] = {update.parent, update.child, true};
+      head = (head + 1) % fifo.size();
+      --pending;
+      ++writes;
+    }
+  }
+  void train(ChildChoice choice) {
+    if (pending == fifo.size()) {
+      ++dropped_updates;
+      return;
+    }
+    fifo[(head + pending) % fifo.size()] = choice;
+    ++pending;
+  }
+  // -2 = no read port; -1 = cold tag; otherwise a real child index.
+  int predict(uint64_t parent) {
+    if (read_this_tick) {
+      ++blocked_reads;
+      return -2;
+    }
+    read_this_tick = true;
+    ++reads;
+    const auto& entry = entries[index(parent)];
+    if (!entry.valid || entry.parent != parent) return -1;
+    ++tag_hits;
+    return entry.child;
+  }
+};
+
 struct SceneView {
+  ChildHistory* history = nullptr;
+  bool reorder_children = false, history_lookup = false;
+  std::array<ChildChoice,4>* retire_updates = nullptr;
+  uint8_t update_count = 0;
   const std::unordered_map<uint64_t, LineBuf>* lines = nullptr;
   uint64_t base_line = 0;   // line holding the scene's first byte
   uint32_t byte_off  = 0;   // scene base within that line
@@ -487,6 +547,11 @@ struct SceneView {
   // Optional output from the replayed walk. Count every logical pop but
   // emit candidates only for the suffix that the previous probe did not see.
   std::vector<uint64_t>* ttp_candidates = nullptr;
+  uint32_t decode_ready = UINT32_MAX;
+  uint32_t need_decode = UINT32_MAX;
+  uint64_t previous_descents = 0, descents = 0;
+  std::vector<uint64_t>* decoded_hints = nullptr;
+  std::vector<uint64_t>* ranked_hints = nullptr;
   uint64_t ttp_previous_pops = 0;
   uint64_t ttp_pops = 0;
 };
@@ -519,6 +584,12 @@ struct Context {
   // root, so the work of the newest step is the difference against these.
   uint64_t chg_box = 0, chg_tri = 0, chg_inst = 0, chg_restart = 0;
   uint64_t chg_nodes = 0, chg_leaves = 0;
+  uint32_t need_decode = UINT32_MAX;
+  uint64_t descents = 0;
+  std::vector<uint64_t> decoded_hints, ranked_hints;
+  uint8_t decode_delay = 0;
+  std::array<ChildChoice,4> retire_updates{};
+  uint8_t update_count = 0;
 
   uint64_t ttp_pops = 0;
 };

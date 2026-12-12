@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <stdexcept>
 #include "rtu_types.h"
 #include "rtu_isect.h"       // BoxPe / TriPe pipeline depths
 #include "rtu_walker.h"      // FlatWalker / Bvh4Walker
@@ -257,6 +258,17 @@ public:
                    (unsigned long long)mem_engine_.prefetches_completed(),
                    mem_engine_.prefetch_budget(), mem_engine_.occupancy_limit(),
                    (unsigned long long)mem_engine_.pressure_deferrals());
+      std::fprintf(stderr, "[history] ch_mode=%d ch_reads=%llu ch_hits=%llu ch_conflicts=%llu "
+                   "ch_writes=%llu ch_dropped=%llu ch_evaluated=%llu ch_correct=%llu "
+                   "ch_static_correct=%llu ch_changed=%llu\n", history_mode_,
+                   (unsigned long long)history_.reads, (unsigned long long)history_.tag_hits,
+                   (unsigned long long)history_.blocked_reads, (unsigned long long)history_.writes,
+                   (unsigned long long)history_.dropped_updates, (unsigned long long)history_.evaluated,
+                   (unsigned long long)history_.correct, (unsigned long long)history_.static_correct,
+                   (unsigned long long)history_.ranked_different);
+      std::fprintf(stderr, "[rtu-stats] pf_buffer_hits=%llu pf_flight_joins=%llu\n",
+                   (unsigned long long)mem_engine_.pf_buffer_hits(),
+                   (unsigned long long)mem_engine_.pf_flight_joins());
       std::fprintf(stderr, "[rtu-stats] pf_demand_before_response=%llu pf_demand_after_response=%llu\n",
                    (unsigned long long)mem_engine_.demand_before_response(),
                    (unsigned long long)mem_engine_.demand_after_response());
@@ -310,14 +322,18 @@ public:
     // kernel launch re-enters reset().
     last_signature_ = 0;
     rr_exec_ = 0;
+    hint_turn_ = 0;
+    history_ = {};
     step_cycles_left_   = 0;
   }
 
   void tick() {
+    if (history_mode_) history_.start_tick();
     mem_engine_.drain_mem_rsp();
     drain_requests();
     promote_slots();
     run_contexts();
+    if (early_enabled_) emit_decoded_hint();
     mem_engine_.issue_memory();
     complete_slots();
     reform_.tick();
@@ -511,6 +527,7 @@ public:
     cx.slot  = slot;
     cx.lane  = lane;
     cx.base_line = scene_root & kRtuLineMask;
+    if (early_enabled_ && ttp_enabled_) mem_engine_.enqueue_prefetch(cx.base_line);
     cx.byte_off  = uint32_t(scene_root - cx.base_line);
     // The ray opens on the reciprocal (1/dir) setup and the scene-header fetch,
     // which cost front-end states like any other step, then drain the reciprocal
@@ -533,6 +550,21 @@ public:
     run_front_end();
   }
 
+  // One new early candidate per cycle across all contexts.
+  void emit_decoded_hint() {
+    const size_t n = contexts_.size();
+    for (auto& cx : contexts_) if (cx.decode_delay) --cx.decode_delay;
+    for (size_t k = 0; k < n; ++k) {
+      size_t i = (hint_turn_ + k) % n;
+      auto& cx = contexts_[i];
+      if (cx.decode_delay || cx.decoded_hints.empty()) continue;
+      mem_engine_.enqueue_prefetch(cx.decoded_hints.front());
+      cx.decoded_hints.erase(cx.decoded_hints.begin());
+      hint_turn_ = (i + 1) % n;
+      break;
+    }
+  }
+
   // Replay this ray's walk against the lines the context holds. The walk is
   // deterministic, so the counters it reports are cumulative over the prefix it
   // could execute; the difference against what has already been charged is the
@@ -548,6 +580,20 @@ public:
     if (ttp_enabled_) {
       sv.ttp_candidates = &candidates;
       sv.ttp_previous_pops = cx.ttp_pops;
+      if (early_enabled_) {
+        sv.decode_ready = cx.need_decode;
+        sv.previous_descents = cx.descents;
+        if (history_mode_) {
+          sv.history = &history_;
+          sv.reorder_children = history_mode_ == 2;
+          sv.retire_updates = &cx.retire_updates;
+        }
+        // A new decode can replace stale hints waiting at this context's port.
+        cx.decoded_hints.clear();
+        cx.ranked_hints.clear();
+        sv.decoded_hints = &cx.decoded_hints;
+        sv.ranked_hints = &cx.ranked_hints;
+      }
     }
 
     PerfStats walk;   // cumulative over the replayed prefix
@@ -560,6 +606,12 @@ public:
 
     if (ttp_enabled_) {
       cx.ttp_pops = sv.ttp_pops;
+      if (early_enabled_) {
+        cx.need_decode = sv.need_decode;
+        cx.descents = sv.descents;
+        cx.update_count = sv.update_count;
+        cx.decode_delay = 3 + unsigned(sv.history_lookup);
+      }
       for (uint64_t line : candidates) {
         if (!sv.miss || line != sv.miss_line)
           mem_engine_.enqueue_prefetch(line);
@@ -659,6 +711,17 @@ public:
       if (cx.pe_lat > 0) --cx.pe_lat;
       if (cx.pe_lat == 0) {
         cx.state = cx.next_state;
+        if (history_mode_) {
+          for (uint8_t u = 0; u < cx.update_count; ++u) history_.train(cx.retire_updates[u]);
+          cx.update_count = 0;
+        }
+        if (early_enabled_ && cx.next_state == CtxState::REQ) {
+          for (uint64_t hint : cx.ranked_hints) {
+            if (hint != cx.req_addr && cx.decoded_hints.size() < 4)
+              cx.decoded_hints.push_back(hint);
+          }
+          cx.ranked_hints.clear();
+        }
         if (cx.state == CtxState::DONE) retire_context(cx);
       }
     }
@@ -803,6 +866,16 @@ private:
   Bvh4Walker           bvh4_walker_;
 #endif
   MemoryEngine         mem_engine_;
+  ChildHistory history_;
+  const int history_mode_ = [] {
+    const char* mode = std::getenv("VX_RTU_CHILD_HISTORY");
+    if (!mode || !*mode) return 0;
+    if (std::strcmp(mode, "delay") == 0) return 1;
+    if (std::strcmp(mode, "rank") == 0) return 2;
+    throw std::invalid_argument("VX_RTU_CHILD_HISTORY expects delay or rank");
+  }();
+  size_t hint_turn_ = 0;
+  const bool early_enabled_ = std::getenv("VX_RTU_EARLY_HINTS") != nullptr;
   const bool ttp_enabled_ = [] {
     const char* value = std::getenv("VX_RTU_TTP");
     return value && std::strcmp(value, "1") == 0;

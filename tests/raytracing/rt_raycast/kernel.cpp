@@ -40,13 +40,22 @@ static vec3 shade_hit(const kernel_arg_t* arg, vec3 ro, vec3 rd,
 }
 
 __kernel void kernel_main(kernel_arg_t* arg) {
+#ifdef RT_RAYCAST_TILE4
+  uint32_t x = (blockIdx.x >> 2) * 4 + threadIdx.x;
+  uint32_t y = blockIdx.y * 4 + (blockIdx.x & 3);
+  if (x >= arg->dst_width || y >= arg->dst_height) return;
+#else
   uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
   uint32_t y = blockIdx.y;
   if (x >= arg->dst_width || y >= arg->dst_height) return;
+#ifndef RT_RAYCAST_STATIC_RASTER
   if (arg->row_stride) {
     // Each column rotates independently, so every pixel is still rendered once.
     y = (y + uint64_t(x) * arg->row_stride) % arg->dst_height;
   }
+
+#endif
+#endif
 
   // Perspective primary ray (same framing as regression/raycast).
   float x_ndc = (x + 0.5f) / arg->dst_width  - 0.5f;

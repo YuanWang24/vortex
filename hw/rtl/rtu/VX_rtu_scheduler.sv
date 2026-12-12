@@ -1953,6 +1953,72 @@ module VX_rtu_scheduler import VX_gpu_pkg::*, VX_fpu_pkg::*, VX_rtu_pkg::*; #(
         wire [SLOT_W-1:0] pop_slot = SLOT_W'(32'(sel_q) / NUM_LANES);
         wire [ADDRW-1:0] pushed_addr = slot_scene[pop_slot] + ADDRW'(stk_wdata_r[31:0]);
         `UNUSED_VAR (pushed_addr[RTU_LINE_SEL_BITS-1:0])
+        wire stack_hint_valid;
+        wire [ADDRW-RTU_LINE_SEL_BITS-1:0] stack_hint_line;
+`ifdef VX_CFG_RTU_EARLY_HINT
+        // The parent is fully assembled at CS_FEED. Offer the first two
+        // physical child slots as their box tests enter the PE, without using
+        // intersection outcomes. Register the hint on its own optional path.
+`ifdef VX_CFG_RTU_CHILD_HISTORY
+        // Parent data already reside in this context's fetch buffer. The
+        // traversal's real chosen child becomes known after box collection.
+        wire [ADDRW-1:0] parent_addr = slot_scene[pop_slot] + ADDRW'(word_x.cur_off);
+        wire capture = x_valid && coll_alloc_r && !box_raw_r;
+        wire descend = x_valid && word_x.cstate == CS_PUSH && coll_free_r
+                    && word_n.cstate == CS_REQ0;
+        reg found_child;
+        reg [IDXW-1:0] selected_idx;
+        always_comb begin
+            found_child = 1'b0;
+            selected_idx = '0;
+            for (integer ci = 0; ci < NODE_W; ci++) begin
+                if (!found_child && ci < 32'(node.n_children) && node.child_off[ci] != 0
+                    && (node.child_off[ci] & RTU_CHILD_OFF_MASK) == word_n.cur_off) begin
+                    found_child = 1'b1;
+                    selected_idx = IDXW'(ci);
+                end
+            end
+        end
+        wire predicted_valid;
+        wire [IDXW-1:0] predicted_idx;
+        VX_rtu_child_history #(.ADDRW(ADDRW), .CHILD_W(IDXW), .NUM_CTX(NUM_CTX), .CTX_W(CTX_TAG_W)) child_history (
+            .clk(clk), .reset(reset), .lookup(capture), .parent(parent_addr), .context_id(sel_q),
+            .teach(descend && found_child), .selected(selected_idx),
+            .predicted_valid(predicted_valid), .predicted(predicted_idx)
+        );
+        // Only reorder the two speculative hints. Box tests retain their
+        // prescribed traversal order. Read the exact tagged parent, even when
+        // different parents share a cache line.
+        wire reorder = predicted_valid && predicted_idx != '0
+                    && RTU_CHILD_BITS'(predicted_idx) < node.n_children
+                    && node.child_off[predicted_idx] != 0;
+        wire [IDXW-1:0] hint_idx = !reorder ? feed_ci : (feed_ci == '0 ? predicted_idx : '0);
+`else
+        wire [IDXW-1:0] hint_idx = feed_ci;
+`endif
+        wire [31:0] child_offset = node.child_off[hint_idx] & RTU_CHILD_OFF_MASK;
+        wire [ADDRW-1:0] child_addr = slot_scene[pop_slot] + ADDRW'(child_offset);
+        `UNUSED_VAR (child_addr[RTU_LINE_SEL_BITS-1:0])
+        reg parent_hint_valid;
+        reg [ADDRW-RTU_LINE_SEL_BITS-1:0] parent_hint_line;
+        always_ff @(posedge clk) begin
+            if (reset) begin
+                parent_hint_valid <= 1'b0;
+            end else begin
+                parent_hint_valid <= box_feed && (word_q.feed_idx < RTU_CHILD_BITS'(2))
+                                  && (node.child_off[hint_idx] != 32'd0);
+                if (box_feed)
+                    parent_hint_line <= child_addr[ADDRW-1:RTU_LINE_SEL_BITS];
+            end
+        end
+        // Both producers are best-effort. Preserve an existing stack hint if
+        // they coincide; the issue controller still gives every demand priority.
+        assign candidate_valid = stack_hint_valid || parent_hint_valid;
+        assign candidate_line  = stack_hint_valid ? stack_hint_line : parent_hint_line;
+`else
+        assign candidate_valid = stack_hint_valid;
+        assign candidate_line  = stack_hint_line;
+`endif
         VX_rtu_prefetch_walk #(
             .NUM_CTX (NUM_CTX),
             .DEPTH   (RTU_STACK_DEPTH),
@@ -1967,8 +2033,8 @@ module VX_rtu_scheduler import VX_gpu_pkg::*, VX_fpu_pkg::*, VX_rtu_pkg::*; #(
             .depth_before    (sp_q),
             .floor_depth     (word_x.in_blas ? word_x.blas_floor : '0),
             .pushed_line     (pushed_addr[ADDRW-1:RTU_LINE_SEL_BITS]),
-            .candidate_valid (candidate_valid),
-            .candidate_line  (candidate_line)
+            .candidate_valid (stack_hint_valid),
+            .candidate_line  (stack_hint_line)
         );
     end else begin : g_flat_ttp
         assign candidate_valid = 1'b0;

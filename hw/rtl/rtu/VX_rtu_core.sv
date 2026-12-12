@@ -276,6 +276,49 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
         ("invalid RT prefetch occupancy threshold"))
     wire [CTX_TAG_W:0] request_tag;
     wire [CTX_TAG_W:0] response_tag = (CTX_TAG_W+1)'(cache_bus_w.rsp_data.tag.value);
+    wire issue_demand_valid;
+    wire issue_demand_ready;
+    wire cache_demand_ready;
+    wire candidate_saved;
+`ifdef VX_CFG_RTU_PF_BUFFER
+    `STATIC_ASSERT((`VX_CFG_RTU_TTP_BUDGET == 1), ("prefetch return buffer supports one outstanding prefetch"))
+    VX_rtu_prefetch_buffer #(
+        .LINE_W (RTU_LINE_ADDRW),
+        .DATA_W (LINE_BITS),
+        .TAG_W  (CTX_TAG_W)
+    ) prefetch_buffer (
+        .clk                (clk),
+        .reset              (reset),
+        .req_valid          (m_req_valid),
+        .req_line           (demand_line),
+        .req_tag            (m_req_tag),
+        .req_ready          (m_req_ready),
+        .issue_demand_valid (issue_demand_valid),
+        .issue_demand_ready (issue_demand_ready),
+        .candidate_line     (candidate_line),
+        .candidate_saved    (candidate_saved),
+        .pf_issue_fire      (cache_bus_w.req_valid && cache_bus_w.req_ready && request_tag[CTX_TAG_W]),
+        .pf_issue_line      (cache_bus_w.req_data.addr),
+        .pf_return_fire     (cache_bus_w.rsp_valid && response_tag[CTX_TAG_W]),
+        .pf_return_data     (cache_bus_w.rsp_data.data),
+        .cache_demand_valid (cache_bus_w.rsp_valid && !response_tag[CTX_TAG_W]),
+        .cache_demand_tag   (CTX_TAG_W'(response_tag)),
+        .cache_demand_data  (cache_bus_w.rsp_data.data),
+        .cache_demand_ready (cache_demand_ready),
+        .rsp_valid          (m_rsp_valid),
+        .rsp_tag            (m_rsp_tag),
+        .rsp_data           (m_rsp_data),
+        .rsp_ready          (m_rsp_ready)
+    );
+`else
+    assign issue_demand_valid = m_req_valid;
+    assign m_req_ready = issue_demand_ready;
+    assign cache_demand_ready = m_rsp_ready;
+    assign candidate_saved = 1'b0;
+    assign m_rsp_valid = cache_bus_w.rsp_valid && !response_tag[CTX_TAG_W];
+    assign m_rsp_data = cache_bus_w.rsp_data.data;
+    assign m_rsp_tag = CTX_TAG_W'(cache_bus_w.rsp_data.tag.value);
+`endif
     VX_rtu_prefetch_issue #(
         .NUM_CTX   (NUM_CTX),
         .BUDGET    (`VX_CFG_RTU_TTP_BUDGET),
@@ -284,12 +327,12 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
     ) prefetch_issue (
         .clk             (clk),
         .reset           (reset),
-        .candidate_valid (candidate_valid),
+        .candidate_valid (candidate_valid && !candidate_saved),
         .candidate_line  (candidate_line),
-        .demand_valid    (m_req_valid),
+        .demand_valid    (issue_demand_valid),
         .demand_line     (demand_line),
         .demand_tag      (m_req_tag),
-        .demand_ready    (m_req_ready),
+        .demand_ready    (issue_demand_ready),
         .cache_ready     (cache_bus_w.req_ready),
         .cache_valid     (cache_bus_w.req_valid),
         .cache_line      (cache_bus_w.req_data.addr),
@@ -298,8 +341,7 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
         .response_tag    (response_tag)
     );
     assign cache_bus_w.req_data.tag.value = CACHE_TAG_VALUE_W'(request_tag);
-    assign cache_bus_w.rsp_ready = response_tag[CTX_TAG_W] || m_rsp_ready;
-    assign m_rsp_valid = cache_bus_w.rsp_valid && !response_tag[CTX_TAG_W];
+    assign cache_bus_w.rsp_ready = response_tag[CTX_TAG_W] || cache_demand_ready;
 `else
     assign cache_bus_w.req_valid = m_req_valid;
     assign cache_bus_w.req_data.addr = demand_line;
@@ -307,14 +349,14 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
     assign m_req_ready = cache_bus_w.req_ready;
     assign cache_bus_w.rsp_ready = m_rsp_ready;
     assign m_rsp_valid = cache_bus_w.rsp_valid;
+    assign m_rsp_data = cache_bus_w.rsp_data.data;
+    assign m_rsp_tag = CTX_TAG_W'(cache_bus_w.rsp_data.tag.value);
 `endif
     assign cache_bus_w.req_data.rw      = 1'b0;
     assign cache_bus_w.req_data.data    = '0;
     assign cache_bus_w.req_data.byteen  = {RTU_LINE_SIZE{1'b1}};
     assign cache_bus_w.req_data.tag.uuid  = '0;
     assign cache_bus_w.req_data.attr    = '0;
-    assign m_rsp_data  = cache_bus_w.rsp_data.data;
-    assign m_rsp_tag   = CTX_TAG_W'(cache_bus_w.rsp_data.tag.value);
     `UNUSED_VAR (cache_bus_w.rsp_data.tag.uuid)
 
     // ── the req channel: RAY beats, and the CONTINUE ──────────────────

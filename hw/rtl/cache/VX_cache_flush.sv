@@ -67,7 +67,7 @@ module VX_cache_flush import VX_gpu_pkg::*; #(
                 if (flush_begin) begin
                     flush_pending_n = 1'b1;
                 end
-                if (counter == ((2 ** `CS_LINE_SEL_BITS)-1)) begin
+                if (32'(counter) == ((2 ** `CS_LINE_SEL_BITS)-1)) begin
                     // STATE_INIT already invalidated all lines, so if a flush
                     // was requested during init, generate flush_end now.
                     state_n = flush_pending_n ? STATE_DONE : STATE_IDLE;

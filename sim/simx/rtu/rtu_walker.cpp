@@ -353,13 +353,33 @@ void walk_bvh4_subtree(SceneView& sv,
     if (++ss.visits > kMaxNodeVisits) return;
     uint8_t kind_buf[4];
     read_scene_bytes(sv, current, sizeof(kind_buf), kind_buf);
-    if (sv.miss) return;
+    if (sv.miss) {
+      sv.need_decode = current;
+      return;
+    }
     uint32_t kind_word = 0;
     std::memcpy(&kind_word, kind_buf, sizeof(uint32_t));
     uint32_t kind  = kind_word & kVxBvhKindMask;
     uint32_t count = (kind_word >> kVxBvhCountShift) & kVxBvhCountMask;
 
+    // Only decode hints for the exact node the preceding probe was waiting on.
+    // Other nodes can be visited functionally before their tests have retired.
+    auto offer_line = [&](std::vector<uint64_t>& dst, uint64_t off) {
+      uint64_t line = sv.base_line + ((sv.byte_off + off) & kRtuLineMask);
+      if (dst.size() < 4 && !sv.lines->count(line)
+          && std::find(dst.begin(), dst.end(), line) == dst.end())
+        dst.push_back(line);
+    };
+    const bool decode_now = sv.decoded_hints && current == sv.decode_ready;
     if (kind == kVxBvhKindLeafTri) {
+      if (decode_now && count) {
+        const uint64_t start = uint64_t(sv.byte_off) + current;
+        const uint64_t end = start + kVxBvhLeafHeaderBytes + uint64_t(count) * kVxBvhTriStride;
+        const uint64_t end_line = (end - 1) & kRtuLineMask;
+        for (uint64_t line = (start & kRtuLineMask) + VX_CFG_MEM_BLOCK_SIZE;
+             line <= end_line && line <= (start & kRtuLineMask) + 2 * VX_CFG_MEM_BLOCK_SIZE; line += VX_CFG_MEM_BLOCK_SIZE)
+          offer_line(*sv.decoded_hints, line - sv.byte_off);
+      }
       ++perf.bvh_leaves_fetched;
       if (!(ctx.ray_flags & VX_RT_FLAG_SKIP_TRIANGLES)) {
         visit_leaf_tri(current, count);
@@ -386,18 +406,50 @@ void walk_bvh4_subtree(SceneView& sv,
 #if VX_CFG_RTU_BVH_WIDTH == 6
       uint8_t node_buf[sizeof(VxBvh6InternalNode)];
       read_scene_bytes(sv, current, sizeof(node_buf), node_buf);
-      if (sv.miss) return;
+      if (sv.miss) {
+        sv.need_decode = current;
+        return;
+      }
       decode_bvh6_node(
           reinterpret_cast<const VxBvh6InternalNode*>(node_buf), count, nv);
 #else
       uint8_t node_buf[sizeof(VxBvhInternalNode)];
       read_scene_bytes(sv, current, sizeof(node_buf), node_buf);
-      if (sv.miss) return;
+      if (sv.miss) {
+        sv.need_decode = current;
+        return;
+      }
       decode_bvh4_node(
           reinterpret_cast<const VxBvhInternalNode*>(node_buf), count, nv);
 #endif
 
-      struct ChildHit { uint32_t offset; float t_near; };
+      // These offsets come straight from the received parent; no ray-box result is used.
+      const uint64_t parent = sv.base_line + sv.byte_off + uint64_t(current);
+      int predicted = -1;
+      if (decode_now) {
+        if (sv.history) {
+          predicted = sv.history->predict(parent);
+          sv.history_lookup |= predicted != -2;
+          if (predicted >= 0 && sv.reorder_children && unsigned(predicted) < nv.n_children
+              && nv.child_offsets[predicted] != kVxBvhChildEmpty) {
+            offer_line(*sv.decoded_hints, nv.child_offsets[predicted] & kVxBvhChildOffsetMask);
+            if (!sv.decoded_hints->empty()) {
+              for (unsigned i = 0; i < unsigned(predicted); ++i) {
+                if (nv.child_offsets[i] == kVxBvhChildEmpty) continue;
+                const auto offset = nv.child_offsets[i] & kVxBvhChildOffsetMask;
+                const auto line = sv.base_line + ((uint64_t(sv.byte_off) + offset) & kRtuLineMask);
+                if (sv.lines->count(line)) continue;
+                sv.history->ranked_different += line != sv.decoded_hints->front();
+                break;
+              }
+            }
+          }
+        }
+        for (unsigned i = 0; i < nv.n_children && sv.decoded_hints->size() < 2; ++i)
+          if (nv.child_offsets[i] != kVxBvhChildEmpty)
+            offer_line(*sv.decoded_hints, nv.child_offsets[i] & kVxBvhChildOffsetMask);
+      }
+      struct ChildHit { uint32_t offset; float t_near; uint8_t index; };
       ChildHit hits[kVxBvhMaxWidth];
       uint32_t hit_count = 0;
       for (uint32_t i = 0; i < nv.n_children; ++i) {
@@ -415,7 +467,7 @@ void walk_bvh4_subtree(SceneView& sv,
         if (!ray_box(rel_mn, rel_mx, inv, ctx.tmin, ctx.best_t, t_near)) {
           continue;
         }
-        hits[hit_count++] = { child_off, t_near };
+        hits[hit_count++] = { child_off, t_near, uint8_t(i) };
       }
       // Insertion-sort children by t_near (nearest-first traversal).
       for (uint32_t i = 1; i < hit_count; ++i) {
@@ -440,6 +492,27 @@ void walk_bvh4_subtree(SceneView& sv,
         }
       }
       if (descend) {
+        if (sv.ranked_hints && ++sv.descents > sv.previous_descents) {
+          if (sv.history) {
+            // These choices are retained locally until the modeled tests retire.
+            if (sv.update_count < sv.retire_updates->size())
+              (*sv.retire_updates)[sv.update_count++] = {parent, hits[dsc].index};
+            else
+              ++sv.history->dropped_updates;
+            if (predicted >= 0) {
+              ++sv.history->evaluated;
+              sv.history->correct += predicted == hits[dsc].index;
+              unsigned first = 0;
+              while (first < nv.n_children && nv.child_offsets[first] == kVxBvhChildEmpty) ++first;
+              sv.history->static_correct += first == hits[dsc].index;
+            }
+          }
+          // Publish only when the modeled box tests have retired. The selected
+          // branch and its nearest stack sibling can both be justified then.
+          offer_line(*sv.ranked_hints, hits[dsc].offset);
+          if (dsc + 1 < hit_count && ss.entries.size() < VX_CFG_RTU_STACK_DEPTH)
+            offer_line(*sv.ranked_hints, hits[dsc + 1].offset);
+        }
         // Farther children first, so the last one dropped is the nearest.
         for (uint32_t i = hit_count; i-- > dsc + 1; ) {
           if (ss.entries.size() < VX_CFG_RTU_STACK_DEPTH) {

@@ -209,12 +209,26 @@ static uint8_t quant_hi(float v, float origin, int exp) {
 }
 
 // Serialize the build tree into the on-disk CW-BVH4 scene buffer.
+enum class SceneLayout { Packed, TopTwo, AllAligned };
+
 static std::vector<uint8_t> serialize(const std::vector<BNode>& nodes, int root,
-                                      const std::vector<Tri>& tris) {
+                                      const std::vector<Tri>& tris, SceneLayout layout) {
+  // The builder numbers nodes in depth-first order; a root's children are
+  // not necessarily consecutive record IDs. Select them by actual links.
+  std::vector<bool> upper_internal(nodes.size(), false);
+  if (layout == SceneLayout::TopTwo && !nodes[root].leaf) {
+    upper_internal[root] = true;
+    for (int c = 0; c < nodes[root].nchild; ++c) {
+      int child = nodes[root].child[c];
+      upper_internal[child] = !nodes[child].leaf;
+    }
+  }
   // Assign byte offsets in node-id order, after the 16 B scene header.
   std::vector<uint32_t> off(nodes.size());
   uint32_t cur = VX_BVH_SCENE_HDR_BYTES;
   for (size_t i = 0; i < nodes.size(); ++i) {
+    if (layout == SceneLayout::AllAligned || upper_internal[i])
+      cur = (cur + 63u) & ~63u;
     off[i] = cur;
     cur += nodes[i].leaf ? (VX_BVH_LEAF_HDR_BYTES + VX_BVH_TRI_STRIDE)
                          : VX_BVH_NODE_BYTES;
@@ -337,16 +351,32 @@ int main(int argc, char** argv) {
   std::string obj = std::string(ASSETS_PATHS) + "/sphere.obj";
   uint32_t W = 32, H = 24;
   uint32_t row_stride = 0;
+  SceneLayout layout = SceneLayout::Packed;
+  bool tile4 = false, static_raster = false;
+  float vertical_fov = 50.0f;
   std::string out = "output.ppm";
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "-m" && i+1 < argc) obj = argv[++i];
     else if (a == "-w" && i+1 < argc) W = std::stoi(argv[++i]);
     else if (a == "-h" && i+1 < argc) H = std::stoi(argv[++i]);
+    else if (a == "--fov" && i+1 < argc) vertical_fov = std::stof(argv[++i]);
     else if (a == "--row-stride" && i+1 < argc) row_stride = std::stoul(argv[++i]);
+    else if (a == "--tile4") tile4 = true;
+    else if (a == "--static-raster") static_raster = true;
+    else if (a == "--layout" && i+1 < argc) {
+      std::string name(argv[++i]);
+      if (name == "packed") layout = SceneLayout::Packed;
+      else if (name == "top2") layout = SceneLayout::TopTwo;
+      else if (name == "aligned") layout = SceneLayout::AllAligned;
+      else { std::cerr << "unknown scene layout: " << name << "\n"; return 1; }
+    }
     else if (a == "-o" && i+1 < argc) out = argv[++i];
   }
 
+  if ((tile4 && static_raster) || ((tile4 || static_raster) && row_stride != 0)) {
+    std::cerr << "choose one ray order: --tile4, --static-raster or --row-stride\n"; return 1;
+  }
   std::vector<Tri> tris;
   if (!load_obj(obj, tris)) return 1;
   std::cout << "loaded " << obj << ": " << tris.size() << " triangles\n";
@@ -356,7 +386,7 @@ int main(int argc, char** argv) {
   for (uint32_t i = 0; i < tris.size(); ++i) order[i] = i;
   Builder b(tris, order);
   int root = b.build(0, (int)tris.size());
-  std::vector<uint8_t> scene = serialize(b.nodes, root, tris);
+  std::vector<uint8_t> scene = serialize(b.nodes, root, tris, layout);
   std::cout << "CW-BVH4: " << b.nodes.size() << " nodes, "
             << scene.size() << " bytes\n";
   if (scene.size() > 16384) {
@@ -388,7 +418,7 @@ int main(int argc, char** argv) {
   arg.camera_right = v3norm(v3cross(arg.camera_forward, world_up));
   arg.camera_up = v3cross(arg.camera_right, arg.camera_forward);
   float aspect = (float)W / (float)H;
-  float half_h = std::tan(0.5f * 50.0f * 3.14159265f / 180.0f);
+  float half_h = std::tan(0.5f * vertical_fov * 3.14159265f / 180.0f);
   arg.viewplane_y = 2.0f * half_h;
   arg.viewplane_x = arg.viewplane_y * aspect;
   arg.light_pos = v3add(center, v3(3.f*radius, 4.f*radius, 2.f*radius));
@@ -416,7 +446,10 @@ int main(int argc, char** argv) {
                             (uint32_t)(shade_arr.size()*sizeof(tri_shade_t)),
                             0, nullptr, nullptr));
 
-  RT_CHECK(vx_module_load_file(device, "kernel.vxbin", &module_));
+  const char* module = "kernel.vxbin";
+  if (tile4) module = "kernel-tile4.vxbin";
+  if (static_raster) module = "kernel-raster.vxbin";
+  RT_CHECK(vx_module_load_file(device, module, &module_));
   RT_CHECK(vx_module_get_kernel(module_, "main", &kernel));
 
   uint64_t num_threads = 1;
@@ -430,9 +463,16 @@ int main(int argc, char** argv) {
     li.struct_size = sizeof(li);
     li.kernel = kernel; li.args_host = &arg; li.args_size = sizeof(arg);
     li.ndim = 2;
-    li.grid_dim[0] = (W + num_threads - 1) / num_threads;
-    li.grid_dim[1] = H;
-    li.block_dim[0] = (uint32_t)num_threads;
+    if (tile4) {
+      // Four consecutive threadgroups render the four rows of one 4x4 tile.
+      li.grid_dim[0] = ((W + 3) / 4) * 4;
+      li.grid_dim[1] = (H + 3) / 4;
+      li.block_dim[0] = 4;
+    } else {
+      li.grid_dim[0] = (W + num_threads - 1) / num_threads;
+      li.grid_dim[1] = H;
+      li.block_dim[0] = (uint32_t)num_threads;
+    }
     li.block_dim[1] = 1;
     RT_CHECK(vx_enqueue_launch(queue, &li, 0, nullptr, &lev));
   }

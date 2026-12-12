@@ -46,7 +46,8 @@ MemoryEngine::MemoryEngine(std::vector<Context>& contexts,
                            std::vector<SimChannel<MemRsp>>& dcache_rsp,
                            PerfStats& perf)
     : contexts_(contexts), dcache_req_(dcache_req), dcache_rsp_(dcache_rsp),
-      perf_(perf), prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
+      perf_(perf), buffer_entries_(read_limit("VX_RTU_PF_BUFFER", 0)),
+      also_save_demands_(std::getenv("VX_RTU_DEMAND_BUFFER") != nullptr), prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
       occupancy_limit_(read_limit("VX_RTU_TTP_OCC_LIMIT", 0)),
       track_reuse_(std::getenv("VX_RTU_STATS") != nullptr) {}
 
@@ -55,6 +56,7 @@ void MemoryEngine::reset() {
   pending_.clear();
 
   prefetch_queue_.clear();
+  saved_.clear();
   prefetch_pending_ = 0;
   completed_without_demand_.clear();
 
@@ -70,6 +72,7 @@ void MemoryEngine::enqueue_prefetch(uint64_t addr) {
   for (const auto& entry : mshr_) {
     if (entry.valid && entry.addr == addr) return;
   }
+  for (const auto& line : saved_) if (line.addr == addr) return;
   prefetch_queue_.push_back(addr);
 }
 
@@ -97,6 +100,32 @@ void MemoryEngine::issue_memory() {
                                    : contexts_[leader].req_addr;
     if (!prefetch) rr_ctx_ = (leader + 1) % nctx;
 
+    if (buffer_entries_ && !prefetch) {
+      // Only speculative responses enter this bounded FIFO; ordinary demand
+      // reads still go through the original cache and tracking path.
+      auto saved = std::find_if(saved_.begin(), saved_.end(),
+                                [addr](const SavedLine& item) { return item.addr == addr; });
+      if (saved != saved_.end()) {
+        Context& cx = contexts_[leader];
+        cx.lines[addr] = saved->data;
+        cx.state = CtxState::PROBE;
+        ++pf_buffer_hits_;
+        if (track_reuse_ && completed_without_demand_.erase(addr)) ++demand_after_response_;
+        continue;
+      }
+      auto flight = std::find_if(mshr_.begin(), mshr_.end(), [addr](const Mshr& item) {
+        return item.valid && item.speculative && item.addr == addr && item.waiters.empty();
+      });
+      if (flight != mshr_.end()) {
+        flight->waiters.push_back(leader);
+        flight->observed_demand = true;
+        contexts_[leader].state = CtxState::WAIT;
+        ++pf_flight_joins_;
+        if (track_reuse_) ++demand_before_response_;
+        continue;
+      }
+    }
+
     // Allocate an entry and issue exactly one load for the whole group.
     uint32_t eidx = kMshrEntries;
     for (uint32_t i = 0; i < mshr_.size(); ++i) {
@@ -113,6 +142,7 @@ void MemoryEngine::issue_memory() {
     Mshr& e = mshr_[eidx];
     e.valid = true;
     e.observed_demand = false;
+    e.speculative = prefetch;
     e.addr  = addr;
     assert(e.waiters.empty());
     if (!prefetch) e.waiters.push_back(leader);
@@ -171,7 +201,16 @@ void MemoryEngine::drain_mem_rsp() {
     Mshr& e = mshr_.at(it->second);
     pending_.erase(it);
 
-    if (e.waiters.empty()) {
+    if (buffer_entries_ && rsp.data && (e.speculative || also_save_demands_)) {
+      const auto prior = std::find_if(saved_.begin(), saved_.end(),
+                                      [&](const SavedLine& line) { return line.addr == e.addr; });
+      if (prior == saved_.end()) {
+        if (saved_.size() == buffer_entries_) saved_.pop_front();
+        saved_.push_back({e.addr, {}});
+        std::memcpy(saved_.back().data.data(), rsp.data->data(), VX_CFG_MEM_BLOCK_SIZE);
+      }
+    }
+    if (e.speculative) {
       assert(prefetch_pending_ != 0);
       --prefetch_pending_;
       ++prefetches_completed_;

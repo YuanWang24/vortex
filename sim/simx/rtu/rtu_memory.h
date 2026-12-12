@@ -28,6 +28,7 @@
 #ifndef _VX_RTU_MEMORY_H_
 #define _VX_RTU_MEMORY_H_
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
@@ -51,6 +52,8 @@ public:
   void reset();
   
   void enqueue_prefetch(uint64_t addr);
+  uint64_t pf_buffer_hits() const { return pf_buffer_hits_; }
+  uint64_t pf_flight_joins() const { return pf_flight_joins_; }
   uint64_t prefetches_issued() const { return prefetches_issued_; }
   uint64_t prefetches_completed() const { return prefetches_completed_; }
   uint64_t pressure_deferrals() const { return pressure_deferrals_; }
@@ -79,6 +82,7 @@ private:
   struct Mshr {
     bool     valid = false;
     bool     observed_demand = false;
+    bool     speculative = false;
     uint64_t addr  = 0;
     std::vector<uint32_t> waiters;
   };
@@ -97,6 +101,15 @@ private:
   uint32_t next_tag_ = 0;
   uint32_t rr_ctx_   = 0;   // SELECT rotation
 
+  // Read-only BVH lines returned by prefetches, invalidated at kernel reset.
+  struct SavedLine {
+    uint64_t addr;
+    std::array<uint8_t, VX_CFG_MEM_BLOCK_SIZE> data;
+  };
+  std::deque<SavedLine> saved_;
+  const uint32_t buffer_entries_;
+  const bool also_save_demands_;
+  uint64_t pf_buffer_hits_ = 0, pf_flight_joins_ = 0;
   const uint32_t prefetch_budget_;
   const uint32_t occupancy_limit_;
   uint32_t prefetch_pending_ = 0;
