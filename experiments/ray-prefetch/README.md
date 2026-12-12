@@ -4,7 +4,9 @@ Haoran Li and Yuan Wang · UCLA CS 254A
 
 [Submission slides (PDF)](Final%20submission/Ray-Traversal%20Prefetching%20on%20Vortex%20-%20Slides.pdf) · [Editable slides](Final%20submission/Ray-Traversal%20Prefetching%20on%20Vortex%20-%20Slides.pptx) · [Research report (PDF)](Final%20submission/Ray-traversal%20prefetching%20on%20Vortex.pdf) · [Editable report](Final%20submission/Ray-traversal%20prefetching%20on%20Vortex.docx)
 
-This study measures when fetching a bounding-volume hierarchy (BVH) node ahead of a ray reduces the time to render a fixed image. It compares request admission, prefetch timing, storage for returned lines, learned child order, and software changes to BVH layout and ray order. The primary performance metric is simulated GPU kernel cycles. A reported throughput ratio divides baseline cycles by candidate cycles within the same workload.
+The course project asks when the Vortex ray-tracing unit should admit a speculative read. We reproduced the traversal-stack hint mechanism and tested an occupancy gate against fixed budgets. Across 32 matched SimX settings, allowing one outstanding stack prefetch improved throughput by 0.25% over disabling prefetching. Adding a strict occupancy gate to the one-slot design issued 4.25% fewer prefetches and reduced geometric-mean kernel cycles by 0.022%. That result motivated two changes to the RT unit. It could issue a useful request earlier and keep the returned node available for the ray. [Original TTP paper](https://arxiv.org/abs/2605.16253) · [Admission experiment](SimX%20results/Whole-system%20experiment.md)
+
+The software study asks a narrower follow-up on the same hardware. A different memory layout changes how many cache lines hold a BVH node. A different pixel order changes how soon nearby rays may reuse that node. These are application-level extensions to the course proposal. Their comparisons preserve the rays, geometry, and output image. Timing covers the GPU kernel. Host construction and upload are outside the measured interval. The throughput ratio is baseline kernel cycles divided by candidate kernel cycles for the same image.
 
 ## Main findings
 
@@ -16,6 +18,18 @@ This study measures when fetching a bounding-volume hierarchy (BVH) node ahead o
 | Final RTL with aligned tiles vs. checkpoint RTL with packed raster | Same eight meshes, paired directly | +28.75% |
 
 Full alignment increased the geometric-mean size of the serialized trees by 9.99%. With packed records held fixed, tiling improved throughput by 3.71% over the general raster shader and by 1.90% over a dedicated raster shader. The 16-setting hardware comparison and the eight-setting joint comparison use different sets of workloads. [Hardware evidence](RTL%20results/Results.md) · [Software factorial](Software%20results/layout-order-grid.csv) · [Direct joint comparison](Software%20results/hardware-order.csv)
+
+### What each hardware change contributed
+
+The same 16 RTL scene/order settings, one speculative slot and identical kernel binary were used for every row. The step and total columns use different denominators. The ratios compound.
+
+| Change | Why it can save cycles | Gain over preceding row or checkpoint | Gain over stack checkpoint |
+|---|---|---:|---:|
+| Add a 2 KiB return buffer to the stack prefetcher | A demand can read a returned line locally or join a prefetch already in flight. | +7.31% | +7.31% |
+| Also generate child hints when the parent is decoded | The memory read can overlap the box tests that decide whether the child is needed. | +4.33% | +11.96% |
+| Also prioritize the child selected on the last visit to that parent | Under a one-request budget, a useful guess can get the first available slot. | +0.87% | +12.93% |
+
+The 2 KiB buffer adds capacity beyond the regular 256 B RT cache. The next two comparisons hold that capacity fixed. For software, across eight raster-origin scenes on the final RTL, full alignment alone gained 7.75%. Tiled launch added 3.02% over the aligned general raster renderer, or 1.29% over an aligned raster shader with the optional row-order branch compiled out. [Hardware cycle table](RTL%20results/Whole%20GPU/comparisons.csv) · [Specialized renderer controls](Software%20results/standard/order_control_summary.csv)
 
 ## Implementation
 
