@@ -106,6 +106,10 @@ module VX_rtu_scheduler import VX_gpu_pkg::*, VX_fpu_pkg::*, VX_rtu_pkg::*; #(
     output wire [(NUM_CTX/NUM_SLOTS)*32-1:0]              win_rd_data,
 
     // ── node/leaf fetch (context-id tagged) ───────────────────────────
+`ifdef VX_CFG_RTU_TTP_ENABLE
+    output wire                              candidate_valid,
+    output wire [`VX_CFG_MEM_ADDR_WIDTH-`CLOG2(`VX_CFG_MEM_BLOCK_SIZE)-1:0] candidate_line,
+`endif
     output wire                              mem_req_valid,
     output wire [`VX_CFG_MEM_ADDR_WIDTH-1:0] mem_req_addr,
     output wire [CTX_TAG_W-1:0]              mem_req_tag,
@@ -1944,6 +1948,33 @@ module VX_rtu_scheduler import VX_gpu_pkg::*, VX_fpu_pkg::*, VX_rtu_pkg::*; #(
     assign cs_wr         = x_valid;
     assign cs_wdata      = word_n;
     assign stk_wr        = x_valid && stk_wr_r;
+`ifdef VX_CFG_RTU_TTP_ENABLE
+    if (!FLAT) begin : g_ttp
+        wire [SLOT_W-1:0] pop_slot = SLOT_W'(32'(sel_q) / NUM_LANES);
+        wire [ADDRW-1:0] pushed_addr = slot_scene[pop_slot] + ADDRW'(stk_wdata_r[31:0]);
+        `UNUSED_VAR (pushed_addr[RTU_LINE_SEL_BITS-1:0])
+        VX_rtu_prefetch_walk #(
+            .NUM_CTX (NUM_CTX),
+            .DEPTH   (RTU_STACK_DEPTH),
+            .LINE_W  (ADDRW-RTU_LINE_SEL_BITS)
+        ) prefetch_walk (
+            .clk             (clk),
+            .reset           (reset),
+            .ctx             (sel_q),
+            .new_walk        (x_valid && (fresh_q || rewalk_q || sp_clr)),
+            .push            (stk_wr),
+            .pop             (x_valid && sp_dec),
+            .depth_before    (sp_q),
+            .floor_depth     (word_x.in_blas ? word_x.blas_floor : '0),
+            .pushed_line     (pushed_addr[ADDRW-1:RTU_LINE_SEL_BITS]),
+            .candidate_valid (candidate_valid),
+            .candidate_line  (candidate_line)
+        );
+    end else begin : g_flat_ttp
+        assign candidate_valid = 1'b0;
+        assign candidate_line = '0;
+    end
+`endif
     assign stk_wdata     = stk_wdata_r;
     assign path_wr       = x_valid && path_wr_r;
     `RUNTIME_ASSERT(~(x_valid && path_wr_r && (path_wlvl_r == '0) && (word_x.cstate == CS_PUSH)),

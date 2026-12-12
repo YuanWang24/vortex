@@ -12,6 +12,8 @@
 // limitations under the License.
 
 #include "socket.h"
+#include <cstdio>
+#include <cstdlib>
 #include "cache_cluster.h"
 #include "core.h"
 #include "cluster.h"
@@ -581,6 +583,14 @@ Socket::Socket(const SimContext& ctx,
 {}
 
 Socket::~Socket() {
+#ifdef VX_CFG_EXT_RTU_ENABLE
+  const char* stats = std::getenv("VX_RTU_STATS");
+  if (stats != nullptr && *stats) {
+    const auto p = impl_->perf_stats();
+    std::fprintf(stderr, "[rtu-stats] rtcache_fill_replacements=%llu\n",
+                 (unsigned long long)p.rtcache.fill_replacements);
+  }
+#endif
   delete impl_;
 }
 

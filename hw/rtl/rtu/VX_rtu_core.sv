@@ -197,6 +197,10 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
     wire [`VX_CFG_MEM_ADDR_WIDTH-1:0] m_req_addr;
     wire [CTX_TAG_W-1:0]              m_req_tag, m_rsp_tag;
     wire [LINE_BITS-1:0]              m_rsp_data;
+`ifdef VX_CFG_RTU_TTP_ENABLE
+    wire candidate_valid;
+    wire [`VX_CFG_MEM_ADDR_WIDTH-`CLOG2(`VX_CFG_MEM_BLOCK_SIZE)-1:0] candidate_line;
+`endif
 
     `UNUSED_VAR (sch_busy)
 
@@ -240,6 +244,10 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
         .win_rd_valid     (wr_valid),
         .win_rd_addr      (wr_addr),
         .win_rd_data      (wr_data),
+    `ifdef VX_CFG_RTU_TTP_ENABLE
+        .candidate_valid  (candidate_valid),
+        .candidate_line   (candidate_line),
+    `endif
         .mem_req_valid    (m_req_valid),
         .mem_req_addr     (m_req_addr),
         .mem_req_tag      (m_req_tag),
@@ -259,20 +267,54 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
     `STATIC_ASSERT(CTX_TAG_W <= CACHE_TAG_VALUE_W,
         ("rtu fetch tag (%0d bits) does not fit the rtcache tag field", CTX_TAG_W))
 
-    assign cache_bus_w.req_valid        = m_req_valid;
+    wire [RTU_LINE_ADDRW-1:0] demand_line = m_req_addr[`VX_CFG_MEM_ADDR_WIDTH-1 -: RTU_LINE_ADDRW];
+`ifdef VX_CFG_RTU_TTP_ENABLE
+    `STATIC_ASSERT((CACHE_TAG_VALUE_W >= CTX_TAG_W+1), ("RT cache tag requires a prefetch bit"))
+    `STATIC_ASSERT((`VX_CFG_RTU_TTP_BUDGET > 0 && `VX_CFG_RTU_TTP_BUDGET <= NUM_CTX),
+        ("invalid RT prefetch budget"))
+    `STATIC_ASSERT((`VX_CFG_RTU_TTP_THRESHOLD >= 0 && `VX_CFG_RTU_TTP_THRESHOLD <= NUM_CTX),
+        ("invalid RT prefetch occupancy threshold"))
+    wire [CTX_TAG_W:0] request_tag;
+    wire [CTX_TAG_W:0] response_tag = (CTX_TAG_W+1)'(cache_bus_w.rsp_data.tag.value);
+    VX_rtu_prefetch_issue #(
+        .NUM_CTX   (NUM_CTX),
+        .BUDGET    (`VX_CFG_RTU_TTP_BUDGET),
+        .THRESHOLD (`VX_CFG_RTU_TTP_THRESHOLD),
+        .LINE_W    (RTU_LINE_ADDRW)
+    ) prefetch_issue (
+        .clk             (clk),
+        .reset           (reset),
+        .candidate_valid (candidate_valid),
+        .candidate_line  (candidate_line),
+        .demand_valid    (m_req_valid),
+        .demand_line     (demand_line),
+        .demand_tag      (m_req_tag),
+        .demand_ready    (m_req_ready),
+        .cache_ready     (cache_bus_w.req_ready),
+        .cache_valid     (cache_bus_w.req_valid),
+        .cache_line      (cache_bus_w.req_data.addr),
+        .cache_tag       (request_tag),
+        .response_fire   (cache_bus_w.rsp_valid && cache_bus_w.rsp_ready),
+        .response_tag    (response_tag)
+    );
+    assign cache_bus_w.req_data.tag.value = CACHE_TAG_VALUE_W'(request_tag);
+    assign cache_bus_w.rsp_ready = response_tag[CTX_TAG_W] || m_rsp_ready;
+    assign m_rsp_valid = cache_bus_w.rsp_valid && !response_tag[CTX_TAG_W];
+`else
+    assign cache_bus_w.req_valid = m_req_valid;
+    assign cache_bus_w.req_data.addr = demand_line;
+    assign cache_bus_w.req_data.tag.value = CACHE_TAG_VALUE_W'(m_req_tag);
+    assign m_req_ready = cache_bus_w.req_ready;
+    assign cache_bus_w.rsp_ready = m_rsp_ready;
+    assign m_rsp_valid = cache_bus_w.rsp_valid;
+`endif
     assign cache_bus_w.req_data.rw      = 1'b0;
-    assign cache_bus_w.req_data.addr    = m_req_addr[`VX_CFG_MEM_ADDR_WIDTH-1 -: RTU_LINE_ADDRW];
     assign cache_bus_w.req_data.data    = '0;
     assign cache_bus_w.req_data.byteen  = {RTU_LINE_SIZE{1'b1}};
     assign cache_bus_w.req_data.tag.uuid  = '0;
-    assign cache_bus_w.req_data.tag.value = CACHE_TAG_VALUE_W'(m_req_tag);
     assign cache_bus_w.req_data.attr    = '0;
-    assign m_req_ready = cache_bus_w.req_ready;
-
-    assign m_rsp_valid = cache_bus_w.rsp_valid;
     assign m_rsp_data  = cache_bus_w.rsp_data.data;
     assign m_rsp_tag   = CTX_TAG_W'(cache_bus_w.rsp_data.tag.value);
-    assign cache_bus_w.rsp_ready = m_rsp_ready;
     `UNUSED_VAR (cache_bus_w.rsp_data.tag.uuid)
 
     // ── the req channel: RAY beats, and the CONTINUE ──────────────────

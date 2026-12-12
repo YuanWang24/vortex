@@ -251,10 +251,20 @@ public:
     if (env == nullptr || env[0] == '\0') return;
     
     if (ttp_enabled_) {
-      std::fprintf(stderr, "[rtu-stats] ttp_issued=%llu ttp_completed=%llu\n",
+      std::fprintf(stderr, "[rtu-stats] ttp_issued=%llu ttp_completed=%llu "
+                   "ttp_budget=%u ttp_occ_limit=%u ttp_pressure_deferrals=%llu\n",
                    (unsigned long long)mem_engine_.prefetches_issued(),
-                   (unsigned long long)mem_engine_.prefetches_completed());
+                   (unsigned long long)mem_engine_.prefetches_completed(),
+                   mem_engine_.prefetch_budget(), mem_engine_.occupancy_limit(),
+                   (unsigned long long)mem_engine_.pressure_deferrals());
+      std::fprintf(stderr, "[rtu-stats] pf_demand_before_response=%llu pf_demand_after_response=%llu\n",
+                   (unsigned long long)mem_engine_.demand_before_response(),
+                   (unsigned long long)mem_engine_.demand_after_response());
     }
+    std::fprintf(stderr, "[rtu-stats] peak_rtu_mshr=%llu outstanding_entry_ticks=%llu queued_candidate_ticks=%llu\n",
+                 (unsigned long long)mem_engine_.peak_outstanding(),
+                 (unsigned long long)mem_engine_.outstanding_entry_ticks(),
+                 (unsigned long long)mem_engine_.queued_candidate_ticks());
 
     const auto& p = perf_stats_;
     std::fprintf(stderr,
@@ -755,6 +765,7 @@ public:
     }
     if (busy) {
       ++perf_stats_.rtu_busy_ticks;
+      mem_engine_.sample_busy_tick();
     }
     uint32_t bound = 0, active = 0;
     for (const auto& cx : contexts_) {

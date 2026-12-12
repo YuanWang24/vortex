@@ -43,6 +43,10 @@ __kernel void kernel_main(kernel_arg_t* arg) {
   uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
   uint32_t y = blockIdx.y;
   if (x >= arg->dst_width || y >= arg->dst_height) return;
+  if (arg->row_stride) {
+    // Each column rotates independently, so every pixel is still rendered once.
+    y = (y + uint64_t(x) * arg->row_stride) % arg->dst_height;
+  }
 
   // Perspective primary ray (same framing as regression/raycast).
   float x_ndc = (x + 0.5f) / arg->dst_width  - 0.5f;

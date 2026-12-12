@@ -84,7 +84,7 @@ typedef struct {
   uint64_t scene_addr;     // CW-BVH4 scene buffer
   uint64_t shade_addr;     // tri_shade_t[num_tris]
   uint32_t num_tris;
-  uint32_t pad0;
+  uint32_t row_stride;
   vec3  camera_pos;
   vec3  camera_forward;
   vec3  camera_right;

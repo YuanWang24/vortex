@@ -64,6 +64,7 @@ public:
 		uint64_t read_misses = 0;
 		uint64_t write_misses = 0;
 		uint64_t evictions = 0;
+		uint64_t fill_replacements = 0;
 		uint64_t bank_stalls = 0;
 		uint64_t mshr_stalls = 0;
 		uint64_t mem_latency = 0;
@@ -74,6 +75,7 @@ public:
 			this->read_misses += rhs.read_misses;
 			this->write_misses += rhs.write_misses;
 			this->evictions += rhs.evictions;
+			this->fill_replacements += rhs.fill_replacements;
 			this->bank_stalls += rhs.bank_stalls;
 			this->mshr_stalls += rhs.mshr_stalls;
 			this->mem_latency += rhs.mem_latency;

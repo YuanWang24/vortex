@@ -336,12 +336,14 @@ static void write_ppm(const std::string& path, const std::vector<uint32_t>& img,
 int main(int argc, char** argv) {
   std::string obj = std::string(ASSETS_PATHS) + "/sphere.obj";
   uint32_t W = 32, H = 24;
+  uint32_t row_stride = 0;
   std::string out = "output.ppm";
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "-m" && i+1 < argc) obj = argv[++i];
     else if (a == "-w" && i+1 < argc) W = std::stoi(argv[++i]);
     else if (a == "-h" && i+1 < argc) H = std::stoi(argv[++i]);
+    else if (a == "--row-stride" && i+1 < argc) row_stride = std::stoul(argv[++i]);
     else if (a == "-o" && i+1 < argc) out = argv[++i];
   }
 
@@ -378,6 +380,7 @@ int main(int argc, char** argv) {
 
   kernel_arg_t arg = {};
   arg.dst_width = W; arg.dst_height = H; arg.num_tris = (uint32_t)tris.size();
+  arg.row_stride = H ? row_stride % H : 0;
   vec3 view_dir = v3norm(v3(0.4f, 0.35f, 1.0f));
   arg.camera_pos = v3add(center, v3scale(view_dir, 2.6f * radius));
   arg.camera_forward = v3norm(v3sub(center, arg.camera_pos));

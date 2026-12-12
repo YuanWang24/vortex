@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "types.h"            // MemReq, MemRsp, SimChannel
@@ -45,15 +46,25 @@ public:
   MemoryEngine(std::vector<Context>& contexts,
                std::vector<SimChannel<MemReq>>& dcache_req,
                std::vector<SimChannel<MemRsp>>& dcache_rsp,
-               PerfStats& perf)
-    : contexts_(contexts), dcache_req_(dcache_req), dcache_rsp_(dcache_rsp),
-      perf_(perf) {}
+               PerfStats& perf);
 
   void reset();
   
   void enqueue_prefetch(uint64_t addr);
   uint64_t prefetches_issued() const { return prefetches_issued_; }
   uint64_t prefetches_completed() const { return prefetches_completed_; }
+  uint64_t pressure_deferrals() const { return pressure_deferrals_; }
+  uint64_t peak_outstanding() const { return peak_outstanding_; }
+  uint32_t prefetch_budget() const { return prefetch_budget_; }
+  uint32_t occupancy_limit() const { return occupancy_limit_; }
+  uint64_t demand_before_response() const { return demand_before_response_; }
+  uint64_t demand_after_response() const { return demand_after_response_; }
+  uint64_t outstanding_entry_ticks() const { return outstanding_entry_ticks_; }
+  uint64_t queued_candidate_ticks() const { return queued_candidate_ticks_; }
+  void sample_busy_tick() {
+    outstanding_entry_ticks_ += pending_.size();
+    queued_candidate_ticks_ += prefetch_queue_.size();
+  }
 
   // SELECT -> MSHR -> issue. At most one distinct line leaves the RTU
   // per port per tick.
@@ -67,6 +78,7 @@ private:
   // coalescing, always the single context that requested it.
   struct Mshr {
     bool     valid = false;
+    bool     observed_demand = false;
     uint64_t addr  = 0;
     std::vector<uint32_t> waiters;
   };
@@ -85,9 +97,19 @@ private:
   uint32_t next_tag_ = 0;
   uint32_t rr_ctx_   = 0;   // SELECT rotation
 
-  bool prefetch_pending_ = false;
+  const uint32_t prefetch_budget_;
+  const uint32_t occupancy_limit_;
+  uint32_t prefetch_pending_ = 0;
+  uint64_t pressure_deferrals_ = 0;
+  uint64_t peak_outstanding_ = 0;
   uint64_t prefetches_issued_ = 0;
   uint64_t prefetches_completed_ = 0;
+  const bool track_reuse_;
+  std::unordered_set<uint64_t> completed_without_demand_;
+  uint64_t demand_before_response_ = 0;
+  uint64_t demand_after_response_ = 0;
+  uint64_t outstanding_entry_ticks_ = 0;
+  uint64_t queued_candidate_ticks_ = 0;
 };
 
 }}  // namespace vortex::rtu

@@ -1435,6 +1435,8 @@ private:
       }
 
       // Repurpose the victim way for the new line: all sectors invalid.
+      if (victim_line.any_valid())
+        ++perf_stats_.fill_replacements;
       victim_line.reset();
       victim_line.tag = addr_tag;
       // Only a new line advances the FIFO pointer; a sector refill keeps it.

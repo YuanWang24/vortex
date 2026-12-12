@@ -15,32 +15,53 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 #include "rtu_types.h"   // Context, CtxState, PerfStats
 
 namespace vortex { namespace rtu {
 
 namespace {
-// Every fetch takes an entry and never gains a second waiter. Sized to the
-// context array: each context has at most one fetch outstanding, so the table
-// can never fill and so can never cap memory-level parallelism.
+// Demand contexts and speculative reads share one table.
 constexpr uint32_t kMshrEntries = VX_CFG_RTU_NUM_CTX;
+
+uint32_t read_limit(const char* name, uint32_t fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') return fallback;
+  const char* end = value + std::strlen(value);
+  uint32_t limit = 0;
+  auto parsed = std::from_chars(value, end, limit);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || limit == 0)
+    throw std::invalid_argument(std::string(name) + " requires a positive integer");
+  return limit;
+}
 }  // namespace
+
+MemoryEngine::MemoryEngine(std::vector<Context>& contexts,
+                           std::vector<SimChannel<MemReq>>& dcache_req,
+                           std::vector<SimChannel<MemRsp>>& dcache_rsp,
+                           PerfStats& perf)
+    : contexts_(contexts), dcache_req_(dcache_req), dcache_rsp_(dcache_rsp),
+      perf_(perf), prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
+      occupancy_limit_(read_limit("VX_RTU_TTP_OCC_LIMIT", 0)),
+      track_reuse_(std::getenv("VX_RTU_STATS") != nullptr) {}
 
 void MemoryEngine::reset() {
   mshr_.assign(kMshrEntries, Mshr{});
   pending_.clear();
 
-  // reset the prefetch queue and flag
   prefetch_queue_.clear();
-  prefetch_pending_ = false;
+  prefetch_pending_ = 0;
+  completed_without_demand_.clear();
 
   next_tag_ = 0;
   rr_ctx_   = 0;
 }
 
-// This function adds a prefetch to the queue.
 void MemoryEngine::enqueue_prefetch(uint64_t addr) {
   constexpr size_t kQueueDepth = 16;
   if (prefetch_queue_.size() == kQueueDepth) return;
@@ -67,7 +88,11 @@ void MemoryEngine::issue_memory() {
       if (contexts_[idx].state == CtxState::REQ) { leader = idx; break; }
     }
     const bool prefetch = leader == nctx;
-    if (prefetch && (prefetch_pending_ || prefetch_queue_.empty())) break;
+    if (prefetch && (prefetch_pending_ >= prefetch_budget_ || prefetch_queue_.empty())) break;
+    if (prefetch && occupancy_limit_ != 0 && pending_.size() >= occupancy_limit_) {
+      ++pressure_deferrals_;
+      break;
+    }
     const uint64_t addr = prefetch ? prefetch_queue_.front()
                                    : contexts_[leader].req_addr;
     if (!prefetch) rr_ctx_ = (leader + 1) % nctx;
@@ -87,12 +112,27 @@ void MemoryEngine::issue_memory() {
 
     Mshr& e = mshr_[eidx];
     e.valid = true;
+    e.observed_demand = false;
     e.addr  = addr;
     assert(e.waiters.empty());
     if (!prefetch) e.waiters.push_back(leader);
+    if (track_reuse_) {
+      // Credit each prefetch at most once, until a newer prefetch of the same line.
+      bool completed = completed_without_demand_.erase(addr) != 0;
+      if (!prefetch) {
+        if (completed) ++demand_after_response_;
+        for (auto& other : mshr_) {
+          if (other.valid && other.waiters.empty() && other.addr == addr && !other.observed_demand) {
+            other.observed_demand = true;
+            ++demand_before_response_;
+          }
+        }
+      }
+    }
 
     uint32_t tag = next_tag_++;
     pending_[tag] = eidx;
+    peak_outstanding_ = std::max<uint64_t>(peak_outstanding_, pending_.size());
 
     MemReq m;
     m.addr    = addr;
@@ -102,12 +142,10 @@ void MemoryEngine::issue_memory() {
     m.uuid    = 0;
     port.send(m);
 
-    // track issued prefetches separatedly and move only the context that issued
-    // a demand request into WAIT
     auto queued = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr);
     if (queued != prefetch_queue_.end()) prefetch_queue_.erase(queued);
     if (prefetch) {
-      prefetch_pending_ = true;
+      ++prefetch_pending_;
       ++prefetches_issued_;
     } else {
       contexts_[leader].state = CtxState::WAIT;
@@ -133,11 +171,12 @@ void MemoryEngine::drain_mem_rsp() {
     Mshr& e = mshr_.at(it->second);
     pending_.erase(it);
 
-    // count the prefetch response and clear the in-flight flag without waking
-    // a traversal context
     if (e.waiters.empty()) {
-      prefetch_pending_ = false;
+      assert(prefetch_pending_ != 0);
+      --prefetch_pending_;
       ++prefetches_completed_;
+      if (track_reuse_ && !e.observed_demand)
+        completed_without_demand_.insert(e.addr);
     }
     
     for (uint32_t c : e.waiters) {

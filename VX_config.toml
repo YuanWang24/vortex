@@ -438,6 +438,9 @@ VX_CFG_RTU_BVH_WIDTH       = 4    # CW-BVH4
 # to always-false.
 VX_CFG_RTU_TLAS_ENABLE     = false
 VX_CFG_RTU_STACK_DEPTH     = 16   # short-stack depth per context
+VX_CFG_RTU_TTP_ENABLE      = false
+VX_CFG_RTU_TTP_BUDGET      = 1    # maximum outstanding speculative reads per RTU
+VX_CFG_RTU_TTP_THRESHOLD   = "expr: $VX_CFG_RTU_NUM_CTX"  # fixed-budget mode at physical capacity
 VX_CFG_RTU_RECIP_DSP_SEED  = 0    # inv_d reciprocal backend: 0=LUT-NR, 1=BRAM seed + DSP Newton-Raphson
 # Map the geometry-PE F32 FMAs/FDIVs onto the hardened vendor FP IP: on for FPGA
 # synth, off for ASIC/sim (mirrors VX_CFG_FPU_USE_DSP).
