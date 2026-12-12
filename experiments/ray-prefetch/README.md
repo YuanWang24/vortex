@@ -2,7 +2,11 @@
 
 Haoran Li and Yuan Wang · UCLA CS 254A
 
-[Submission slides (PDF)](Final%20submission/Ray-Traversal%20Prefetching%20on%20Vortex%20-%20Slides.pdf) · [Editable slides](Final%20submission/Ray-Traversal%20Prefetching%20on%20Vortex%20-%20Slides.pptx) · [Research report (PDF)](Final%20submission/Ray-traversal%20prefetching%20on%20Vortex.pdf) · [Editable report](Final%20submission/Ray-traversal%20prefetching%20on%20Vortex.docx)
+| Project material | PDF | Editable file |
+|---|---|---|
+| Four-page submission report | [Submission PDF](Final%20submission/Ray-traversal%20prefetching%20on%20Vortex%20-%204-page%20report.pdf) | [Word](Final%20submission/Ray-traversal%20prefetching%20on%20Vortex%20-%204-page%20report.docx) |
+| Full research report | [Full PDF](Final%20submission/Ray-traversal%20prefetching%20on%20Vortex.pdf) | [Word](Final%20submission/Ray-traversal%20prefetching%20on%20Vortex.docx) |
+| Final slides | [Slides PDF](Final%20submission/Ray-Traversal%20Prefetching%20on%20Vortex%20-%20Slides.pdf) | [PowerPoint](Final%20submission/Ray-Traversal%20Prefetching%20on%20Vortex%20-%20Slides.pptx) |
 
 The course project asks when the Vortex ray-tracing unit should admit a speculative read. We reproduced the traversal-stack hint mechanism and tested an occupancy gate against fixed budgets. Across 32 matched SimX settings, allowing one outstanding stack prefetch improved throughput by 0.25% over disabling prefetching. Adding a strict occupancy gate to the one-slot design issued 4.25% fewer prefetches and reduced geometric-mean kernel cycles by 0.022%. That result motivated two changes to the RT unit. It could issue a useful request earlier and keep the returned node available for the ray. [Original TTP paper](https://arxiv.org/abs/2605.16253) · [Admission experiment](SimX%20results/Whole-system%20experiment.md)
 

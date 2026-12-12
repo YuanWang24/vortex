@@ -13,7 +13,7 @@ Vortex news can be found on its [website](https://vortexgpgpu.github.io/index.ht
 
 The team measured when prefetching BVH nodes reduces GPU rendering time. The report explains the changes to the ray-tracing unit and what each contributed. The experiment guide connects those results to source code, raw counters, and reproduction commands.
 
-[Final slides (PDF)](experiments/ray-prefetch/Final%20submission/Ray-Traversal%20Prefetching%20on%20Vortex%20-%20Slides.pdf) · [Research report (PDF)](experiments/ray-prefetch/Final%20submission/Ray-traversal%20prefetching%20on%20Vortex.pdf) · [Implementation and experiment guide](experiments/ray-prefetch/README.md)
+[Four-page submission report](experiments/ray-prefetch/Final%20submission/Ray-traversal%20prefetching%20on%20Vortex%20-%204-page%20report.pdf) · [Full research report](experiments/ray-prefetch/Final%20submission/Ray-traversal%20prefetching%20on%20Vortex.pdf) · [Final slides](experiments/ray-prefetch/Final%20submission/Ray-Traversal%20Prefetching%20on%20Vortex%20-%20Slides.pdf) · [Implementation and experiment guide](experiments/ray-prefetch/README.md)
 
 ## Citation
 ```
