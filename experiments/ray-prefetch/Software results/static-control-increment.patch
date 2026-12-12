@@ -1,0 +1,58 @@
+--- a/tests/raytracing/rt_raycast/main.cpp
++++ b/tests/raytracing/rt_raycast/main.cpp
+@@ -352,7 +352,7 @@
+   uint32_t W = 32, H = 24;
+   uint32_t row_stride = 0;
+   SceneLayout layout = SceneLayout::Packed;
+-  bool tile4 = false;
++  bool tile4 = false, static_raster = false;
+   float vertical_fov = 50.0f;
+   std::string out = "output.ppm";
+   for (int i = 1; i < argc; ++i) {
+@@ -363,6 +363,7 @@
+     else if (a == "--fov" && i+1 < argc) vertical_fov = std::stof(argv[++i]);
+     else if (a == "--row-stride" && i+1 < argc) row_stride = std::stoul(argv[++i]);
+     else if (a == "--tile4") tile4 = true;
++    else if (a == "--static-raster") static_raster = true;
+     else if (a == "--layout" && i+1 < argc) {
+       std::string name(argv[++i]);
+       if (name == "packed") layout = SceneLayout::Packed;
+@@ -373,8 +374,8 @@
+     else if (a == "-o" && i+1 < argc) out = argv[++i];
+   }
+ 
+-  if (tile4 && row_stride != 0) {
+-    std::cerr << "--tile4 and --row-stride describe different ray orders\n"; return 1;
++  if ((tile4 && static_raster) || ((tile4 || static_raster) && row_stride != 0)) {
++    std::cerr << "choose one ray order: --tile4, --static-raster or --row-stride\n"; return 1;
+   }
+   std::vector<Tri> tris;
+   if (!load_obj(obj, tris)) return 1;
+@@ -445,7 +446,10 @@
+                             (uint32_t)(shade_arr.size()*sizeof(tri_shade_t)),
+                             0, nullptr, nullptr));
+ 
+-  RT_CHECK(vx_module_load_file(device, tile4 ? "kernel-tile4.vxbin" : "kernel.vxbin", &module_));
++  const char* module = "kernel.vxbin";
++  if (tile4) module = "kernel-tile4.vxbin";
++  if (static_raster) module = "kernel-raster.vxbin";
++  RT_CHECK(vx_module_load_file(device, module, &module_));
+   RT_CHECK(vx_module_get_kernel(module_, "main", &kernel));
+ 
+   uint64_t num_threads = 1;
+--- a/tests/raytracing/rt_raycast/kernel.cpp
++++ b/tests/raytracing/rt_raycast/kernel.cpp
+@@ -48,11 +48,13 @@
+   uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
+   uint32_t y = blockIdx.y;
+   if (x >= arg->dst_width || y >= arg->dst_height) return;
++#ifndef RT_RAYCAST_STATIC_RASTER
+   if (arg->row_stride) {
+     // Each column rotates independently, so every pixel is still rendered once.
+     y = (y + uint64_t(x) * arg->row_stride) % arg->dst_height;
+   }
+ 
++#endif
+ #endif
+ 
+   // Perspective primary ray (same framing as regression/raycast).

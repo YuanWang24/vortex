@@ -1,0 +1,103 @@
+--- a/hw/rtl/rtu/VX_rtu_scheduler.sv
++++ b/hw/rtl/rtu/VX_rtu_scheduler.sv
+@@ -1959,7 +1959,44 @@
+         // The parent is fully assembled at CS_FEED. Offer the first two
+         // physical child slots as their box tests enter the PE, without using
+         // intersection outcomes. Register the hint on its own optional path.
+-        wire [31:0] child_offset = node.child_off[feed_ci] & RTU_CHILD_OFF_MASK;
++`ifdef VX_CFG_RTU_CHILD_HISTORY
++        // Parent data already reside in this context's fetch buffer. The
++        // traversal's real chosen child becomes known after box collection.
++        wire [ADDRW-1:0] parent_addr = slot_scene[pop_slot] + ADDRW'(word_x.cur_off);
++        wire capture = x_valid && coll_alloc_r && !box_raw_r;
++        wire descend = x_valid && word_x.cstate == CS_PUSH && coll_free_r
++                    && word_n.cstate == CS_REQ0;
++        reg found_child;
++        reg [IDXW-1:0] selected_idx;
++        always_comb begin
++            found_child = 1'b0;
++            selected_idx = '0;
++            for (integer ci = 0; ci < NODE_W; ci++) begin
++                if (!found_child && ci < 32'(node.n_children) && node.child_off[ci] != 0
++                    && (node.child_off[ci] & RTU_CHILD_OFF_MASK) == word_n.cur_off) begin
++                    found_child = 1'b1;
++                    selected_idx = IDXW'(ci);
++                end
++            end
++        end
++        wire predicted_valid;
++        wire [IDXW-1:0] predicted_idx;
++        VX_rtu_child_history #(.ADDRW(ADDRW), .CHILD_W(IDXW), .NUM_CTX(NUM_CTX), .CTX_W(CTX_TAG_W)) child_history (
++            .clk(clk), .reset(reset), .lookup(capture), .parent(parent_addr), .context_id(sel_q),
++            .teach(descend && found_child), .selected(selected_idx),
++            .predicted_valid(predicted_valid), .predicted(predicted_idx)
++        );
++        // Only reorder the two speculative hints. Box tests retain their
++        // prescribed traversal order. Read the exact tagged parent, even when
++        // different parents share a cache line.
++        wire reorder = predicted_valid && predicted_idx != '0
++                    && RTU_CHILD_BITS'(predicted_idx) < node.n_children
++                    && node.child_off[predicted_idx] != 0;
++        wire [IDXW-1:0] hint_idx = !reorder ? feed_ci : (feed_ci == '0 ? predicted_idx : '0);
++`else
++        wire [IDXW-1:0] hint_idx = feed_ci;
++`endif
++        wire [31:0] child_offset = node.child_off[hint_idx] & RTU_CHILD_OFF_MASK;
+         wire [ADDRW-1:0] child_addr = slot_scene[pop_slot] + ADDRW'(child_offset);
+         reg parent_hint_valid;
+         reg [ADDRW-RTU_LINE_SEL_BITS-1:0] parent_hint_line;
+@@ -1968,7 +2005,7 @@
+                 parent_hint_valid <= 1'b0;
+             end else begin
+                 parent_hint_valid <= box_feed && (word_q.feed_idx < RTU_CHILD_BITS'(2))
+-                                  && (node.child_off[feed_ci] != 32'd0);
++                                  && (node.child_off[hint_idx] != 32'd0);
+                 if (box_feed)
+                     parent_hint_line <= child_addr[ADDRW-1:RTU_LINE_SEL_BITS];
+             end
+--- /dev/null
++++ b/hw/rtl/rtu/VX_rtu_child_history.sv
+@@ -0,0 +1,43 @@
++// Per-parent child predictor. One synchronous lookup and update per clock.
++// The result is held separately for each live ray context until its next lookup.
++module VX_rtu_child_history #(
++    parameter integer ADDRW = 32,
++    parameter integer CHILD_W = 2,
++    parameter integer NUM_CTX = 16,
++    parameter integer CTX_W = (NUM_CTX <= 1) ? 1 : $clog2(NUM_CTX)
++) (
++    input wire clk, reset,
++    input wire lookup,
++    input wire [ADDRW-1:0] parent,
++    input wire [CTX_W-1:0] context_id,
++    input wire teach,
++    input wire [CHILD_W-1:0] selected,
++    output wire predicted_valid,
++    output wire [CHILD_W-1:0] predicted
++);
++    wire [5:0] index = parent[7:2] ^ parent[13:8];
++    reg [63:0] valid;
++    reg [ADDRW-1:0] tags [64];
++    reg [CHILD_W-1:0] children [64];
++    reg [NUM_CTX-1:0] context_valid;
++    reg [CHILD_W-1:0] context_child [NUM_CTX];
++
++    always_ff @(posedge clk) begin
++        if (reset) begin
++            valid <= '0;
++            context_valid <= '0;
++        end else begin
++            if (lookup) begin
++                context_valid[context_id] <= valid[index] && (tags[index] == parent);
++                context_child[context_id] <= children[index];
++            end
++            if (teach) begin
++                valid[index] <= 1'b1;
++                tags[index] <= parent;
++                children[index] <= selected;
++            end
++        end
++    end
++    assign predicted_valid = context_valid[context_id];
++    assign predicted = context_child[context_id];
++endmodule

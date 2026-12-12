@@ -1,0 +1,55 @@
+--- a/sim/simx/rtu/rtu_memory.h
++++ b/sim/simx/rtu/rtu_memory.h
+@@ -105,10 +105,12 @@
+   struct SavedLine {
+     uint64_t addr;
+     std::array<uint8_t, VX_CFG_MEM_BLOCK_SIZE> data;
++    bool reused = false;
+   };
+   std::deque<SavedLine> saved_;
+   const uint32_t buffer_entries_;
+   const bool also_save_demands_;
++  const bool second_chance_;
+   uint64_t pf_buffer_hits_ = 0, pf_flight_joins_ = 0;
+   const uint32_t prefetch_budget_;
+   const uint32_t occupancy_limit_;
+--- a/sim/simx/rtu/rtu_memory.cpp
++++ b/sim/simx/rtu/rtu_memory.cpp
+@@ -47,7 +47,9 @@
+                            PerfStats& perf)
+     : contexts_(contexts), dcache_req_(dcache_req), dcache_rsp_(dcache_rsp),
+       perf_(perf), buffer_entries_(read_limit("VX_RTU_PF_BUFFER", 0)),
+-      also_save_demands_(std::getenv("VX_RTU_DEMAND_BUFFER") != nullptr), prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
++      also_save_demands_(std::getenv("VX_RTU_DEMAND_BUFFER") != nullptr),
++      second_chance_(read_limit("VX_RTU_SECOND_CHANCE", 0) == 1),
++      prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
+       occupancy_limit_(read_limit("VX_RTU_TTP_OCC_LIMIT", 0)),
+       track_reuse_(std::getenv("VX_RTU_STATS") != nullptr) {}
+ 
+@@ -108,6 +110,7 @@
+       if (saved != saved_.end()) {
+         Context& cx = contexts_[leader];
+         cx.lines[addr] = saved->data;
++        if (second_chance_) saved->reused = true;
+         cx.state = CtxState::PROBE;
+         ++pf_buffer_hits_;
+         if (track_reuse_ && completed_without_demand_.erase(addr)) ++demand_after_response_;
+@@ -205,7 +208,17 @@
+       const auto prior = std::find_if(saved_.begin(), saved_.end(),
+                                       [&](const SavedLine& line) { return line.addr == e.addr; });
+       if (prior == saved_.end()) {
+-        if (saved_.size() == buffer_entries_) saved_.pop_front();
++        if (saved_.size() == buffer_entries_) {
++          // Give the oldest line at most one reprieve on this fill. The next
++          // oldest is the victim regardless of its bit, so there is no scan.
++          if (second_chance_ && saved_.size() > 1 && saved_.front().reused) {
++            SavedLine retained = saved_.front();
++            retained.reused = false;
++            saved_.pop_front();
++            saved_.push_back(retained);
++          }
++          saved_.pop_front();
++        }
+         saved_.push_back({e.addr, {}});
+         std::memcpy(saved_.back().data.data(), rsp.data->data(), VX_CFG_MEM_BLOCK_SIZE);
+       }

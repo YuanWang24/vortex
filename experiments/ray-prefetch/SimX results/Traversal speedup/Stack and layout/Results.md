@@ -1,0 +1,20 @@
+# Stack-distance checks and aligned BVH records
+
+This independent SimX experiment keeps the checkpoint's one-prefetch budget and tests two additional changes. Each cached BVH record can start on a 64-byte boundary, so one line can hold the entire internal node or single-triangle leaf. The second change stores the ray's bounding-box entry distance with each deferred stack entry. If a closer hit makes a deferred node unreachable, a distance check can suppress its hint and skip its traversal. The model charges a shared front-end FSM step (two cycles) for every stack distance comparison that checks a pop or screens a speculative candidate. The BVH topology, triangles, GPU kernel and original ray hit tests stay identical.
+
+**Where this helped.** On a close-up of the stock cylinder, 64×48 pixels and dispersed ray order, the checkpoint took 2,336,648 kernel cycles. Alignment and stack checks with the checkpoint prefetcher took 1,961,398 cycles, a **1.191× speedup**. Alignment alone took 2,125,226 cycles and stack pruning alone took 2,103,410. With both changes and prefetching disabled, the same render took 1,975,702 cycles. Most of this example's gain came from laying out records and skipping dead traversals. Prefetching contributed another 1.0073× with those changes enabled. The aligned cylinder BVH grew from 12,144 to 13,176 bytes. The walker skipped 9,063 deferred entries among the 3,072 rays.
+
+The same close-up at 32×24 took 565,859 cycles under the checkpoint and 486,579 under the combined design for dispersed rays, a 1.163× speedup. The raster view improved 1.127× at 32×24 and 1.150× at 64×48. Holding the normal 50° camera and averaging across the four stock meshes and both ray orders gave 1.042× over the checkpoint. The normal-camera crossed-screen and panel-rack family together gave 0.961×. Alignment can increase footprint and change cache conflicts; distance checks cost time when they rarely discard useful work.
+
+All 364 full-application renders matched the CPU reference byte for byte and retired identical GPU instruction counts within matched settings. All 24 packed-layout stock off/fixed/gated results exactly matched the archived 256 B, 800 MT/s checkpoint cycles and image hashes. Another 18,432 independent component checks covered hit/miss, closest-hit distance and primitive ID for the tile and layered workloads. These are simulator results for read-only scenes.
+
+## Reproduction
+
+Apply [stack-layout.patch](stack-layout.patch) to a separate copy of the final project checkout and build the stock RV32 raycast application and SimX runtime. Use a 256 B RT cache, BVH width four, 800 MT/s and performance counters as in the project README. From a configured build tree, the relevant flags are `-DVX_CFG_EXT_RTU_ENABLE -DVX_CFG_RTU_BVH_WIDTH=4 -DVX_CFG_RTCACHE_SIZE=256 -DVX_CFG_PLATFORM_MEMORY_DATA_RATE=800 -DPERF_ENABLE`. [measure.py](measure.py) runs the full layout × bounds × prefetch experiment in an isolated process per setting. Its default is the original 50° view and 32×24 resolution. For example, with `study` set to this folder and `repo` to the patched source checkout:
+
+    python3 "$study/measure.py" "$repo" new-stock --build "$repo/build"
+    python3 "$study/measure.py" "$repo" new-close --build "$repo/build" --fov 25 --width 64 --height 48 --meshes "$repo/tests/regression/raycast/assets/cylinder.obj"
+
+The patch supports packed and aligned layouts, prefetch-candidate filtering alone, and filtering plus actual pop pruning. The two camera choices are 50° and 25°. All switches default to the original traversal and layout. The project scene-size limit is preserved. For the independent hit checks build the patched `miscs/rtu_admission` component bench using its supplied build script and run `check_hits.py /path/to/rtu_admission new-checks`.
+
+[Matched comparisons](comparisons.csv) · [Stock inputs](stock/runs.csv) · [Targeted inputs](targeted/runs.csv) · [Close-up controls](close/runs.csv) · [Resolution check](repeat64/runs.csv) · [Independent hit checks](closest-hit-checks/checks.csv)

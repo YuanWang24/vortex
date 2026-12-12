@@ -1,0 +1,147 @@
+--- a/sim/simx/rtu/rtu_core.cpp
++++ b/sim/simx/rtu/rtu_core.cpp
+@@ -257,6 +257,10 @@
+                    (unsigned long long)mem_engine_.prefetches_completed(),
+                    mem_engine_.prefetch_budget(), mem_engine_.occupancy_limit(),
+                    (unsigned long long)mem_engine_.pressure_deferrals());
++      std::fprintf(stderr, "[rtu-stats] ranked_added=%llu ranked_promoted=%llu ranked_displaced=%llu\n",
++                   (unsigned long long)mem_engine_.ranked_added(),
++                   (unsigned long long)mem_engine_.ranked_promoted(),
++                   (unsigned long long)mem_engine_.ranked_displaced());
+       std::fprintf(stderr, "[rtu-stats] pf_buffer_hits=%llu pf_flight_joins=%llu\n",
+                    (unsigned long long)mem_engine_.pf_buffer_hits(),
+                    (unsigned long long)mem_engine_.pf_flight_joins());
+@@ -547,7 +551,8 @@
+       size_t i = (hint_turn_ + k) % n;
+       auto& cx = contexts_[i];
+       if (cx.decode_delay || cx.decoded_hints.empty()) continue;
+-      mem_engine_.enqueue_prefetch(cx.decoded_hints.front());
++      const uint64_t staged = cx.decoded_hints.front();
++      mem_engine_.enqueue_prefetch(staged & ~kRankedHint, (staged & kRankedHint) != 0);
+       cx.decoded_hints.erase(cx.decoded_hints.begin());
+       hint_turn_ = (i + 1) % n;
+       break;
+@@ -695,9 +700,21 @@
+       if (cx.pe_lat == 0) {
+         cx.state = cx.next_state;
+         if (early_enabled_ && cx.next_state == CtxState::REQ) {
++          // Ranked hints become visible only when this ray's modeled tests retire.
++          // Keep the existing port timing and round-robin selection across contexts.
++          auto& staged = cx.decoded_hints;
++          size_t ranked_count = 0;
+           for (uint64_t hint : cx.ranked_hints) {
+-            if (hint != cx.req_addr && cx.decoded_hints.size() < 4)
+-              cx.decoded_hints.push_back(hint);
++            if (hint == cx.req_addr) continue;
++            if (!ranked_first_) {
++              if (staged.size() < 4) staged.push_back(hint);
++              continue;
++            }
++            auto duplicate = std::find(staged.begin(), staged.end(), hint);
++            if (duplicate != staged.end()) staged.erase(duplicate);
++            if (staged.size() == 4) staged.pop_back();
++            staged.insert(staged.begin() + ranked_count, hint | kRankedHint);
++            ++ranked_count;
+           }
+           cx.ranked_hints.clear();
+         }
+@@ -846,6 +863,12 @@
+ #endif
+   MemoryEngine         mem_engine_;
+   size_t hint_turn_ = 0;
++  // The low bit is available on aligned cache-line addresses in the staging queue.
++  static constexpr uint64_t kRankedHint = 1;
++  const bool ranked_first_ = [] {
++    const char* setting = std::getenv("VX_RTU_RANKED_FIRST");
++    return setting && std::strcmp(setting, "1") == 0;
++  }();
+   const bool early_enabled_ = std::getenv("VX_RTU_EARLY_HINTS") != nullptr;
+   const bool ttp_enabled_ = [] {
+     const char* value = std::getenv("VX_RTU_TTP");
+--- a/sim/simx/rtu/rtu_memory.h
++++ b/sim/simx/rtu/rtu_memory.h
+@@ -51,7 +51,10 @@
+ 
+   void reset();
+   
+-  void enqueue_prefetch(uint64_t addr);
++  void enqueue_prefetch(uint64_t addr, bool ranked = false);
++  uint64_t ranked_added() const { return ranked_added_; }
++  uint64_t ranked_promoted() const { return ranked_promoted_; }
++  uint64_t ranked_displaced() const { return ranked_displaced_; }
+   uint64_t pf_buffer_hits() const { return pf_buffer_hits_; }
+   uint64_t pf_flight_joins() const { return pf_flight_joins_; }
+   uint64_t prefetches_issued() const { return prefetches_issued_; }
+@@ -98,6 +101,9 @@
+   // waiter, so one code path serves both.
+   std::unordered_map<uint32_t, uint32_t> pending_;
+   std::deque<uint64_t> prefetch_queue_;
++  // The leading slice contains post-test lines, in arrival order within class.
++  size_t ranked_count_ = 0;
++  uint64_t ranked_added_ = 0, ranked_promoted_ = 0, ranked_displaced_ = 0;
+   uint32_t next_tag_ = 0;
+   uint32_t rr_ctx_   = 0;   // SELECT rotation
+ 
+--- a/sim/simx/rtu/rtu_memory.cpp
++++ b/sim/simx/rtu/rtu_memory.cpp
+@@ -56,6 +56,7 @@
+   pending_.clear();
+ 
+   prefetch_queue_.clear();
++  ranked_count_ = 0;
+   saved_.clear();
+   prefetch_pending_ = 0;
+   completed_without_demand_.clear();
+@@ -64,16 +65,35 @@
+   rr_ctx_   = 0;
+ }
+ 
+-void MemoryEngine::enqueue_prefetch(uint64_t addr) {
++void MemoryEngine::enqueue_prefetch(uint64_t addr, bool ranked) {
+   constexpr size_t kQueueDepth = 16;
+-  if (prefetch_queue_.size() == kQueueDepth) return;
+-  if (std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr)
+-      != prefetch_queue_.end()) return;
++  const auto first_normal = prefetch_queue_.begin() + ranked_count_;
++  auto queued = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr);
++  if (queued != prefetch_queue_.end()) {
++    if (ranked && queued >= first_normal) {
++      std::rotate(first_normal, queued, queued + 1);
++      ++ranked_count_;
++      ++ranked_promoted_;
++    }
++    return;
++  }
++  if (prefetch_queue_.size() == kQueueDepth && (!ranked || ranked_count_ == kQueueDepth))
++    return;
+   for (const auto& entry : mshr_) {
+     if (entry.valid && entry.addr == addr) return;
+   }
+   for (const auto& line : saved_) if (line.addr == addr) return;
+-  prefetch_queue_.push_back(addr);
++  if (ranked) {
++    if (prefetch_queue_.size() == kQueueDepth) {
++      prefetch_queue_.pop_back();
++      ++ranked_displaced_;
++    }
++    prefetch_queue_.insert(prefetch_queue_.begin() + ranked_count_, addr);
++    ++ranked_count_;
++    ++ranked_added_;
++  } else {
++    prefetch_queue_.push_back(addr);
++  }
+ }
+ 
+ void MemoryEngine::issue_memory() {
+@@ -173,7 +193,10 @@
+     port.send(m);
+ 
+     auto queued = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr);
+-    if (queued != prefetch_queue_.end()) prefetch_queue_.erase(queued);
++    if (queued != prefetch_queue_.end()) {
++      if (queued < prefetch_queue_.begin() + ranked_count_) --ranked_count_;
++      prefetch_queue_.erase(queued);
++    }
+     if (prefetch) {
+       ++prefetch_pending_;
+       ++prefetches_issued_;

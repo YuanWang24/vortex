@@ -1,0 +1,231 @@
+--- a/sim/simx/rtu/rtu_types.h
++++ b/sim/simx/rtu/rtu_types.h
+@@ -477,7 +477,67 @@
+ // pulled, keyed by address. A read of a line it does not hold is a miss — the
+ // walker reports it and stops, and the context fetches it. That is the whole
+ // demand-fetch model: the walk itself discovers the fetch stream.
++struct ChildChoice {
++  uint64_t parent;
++  uint8_t child;
++};
++
++struct ChildHistory {
++  // Two low address bits are always zero for this packed BVH format.
++  static size_t index(uint64_t parent) {
++    uint64_t word = parent >> 2;
++    return (word ^ (word >> 6)) & 63;
++  }
++  struct Entry {
++    uint64_t parent = 0;
++    uint8_t child = 0;
++    bool valid = false;
++  };
++  std::array<Entry,64> entries{};
++  std::array<ChildChoice,4> fifo{};
++  size_t head = 0, pending = 0;
++  bool read_this_tick = false;
++  uint64_t reads = 0, tag_hits = 0, blocked_reads = 0, writes = 0, dropped_updates = 0;
++  uint64_t evaluated = 0, correct = 0, static_correct = 0, ranked_different = 0;
++
++  void start_tick() {
++    read_this_tick = false;
++    if (pending) {
++      const auto update = fifo[head];
++      entries[index(update.parent)] = {update.parent, update.child, true};
++      head = (head + 1) % fifo.size();
++      --pending;
++      ++writes;
++    }
++  }
++  void train(ChildChoice choice) {
++    if (pending == fifo.size()) {
++      ++dropped_updates;
++      return;
++    }
++    fifo[(head + pending) % fifo.size()] = choice;
++    ++pending;
++  }
++  // -2 = no read port; -1 = cold tag; otherwise a real child index.
++  int predict(uint64_t parent) {
++    if (read_this_tick) {
++      ++blocked_reads;
++      return -2;
++    }
++    read_this_tick = true;
++    ++reads;
++    const auto& entry = entries[index(parent)];
++    if (!entry.valid || entry.parent != parent) return -1;
++    ++tag_hits;
++    return entry.child;
++  }
++};
++
+ struct SceneView {
++  ChildHistory* history = nullptr;
++  bool reorder_children = false, history_lookup = false;
++  std::array<ChildChoice,4>* retire_updates = nullptr;
++  uint8_t update_count = 0;
+   const std::unordered_map<uint64_t, LineBuf>* lines = nullptr;
+   uint64_t base_line = 0;   // line holding the scene's first byte
+   uint32_t byte_off  = 0;   // scene base within that line
+@@ -528,6 +588,8 @@
+   uint64_t descents = 0;
+   std::vector<uint64_t> decoded_hints, ranked_hints;
+   uint8_t decode_delay = 0;
++  std::array<ChildChoice,4> retire_updates{};
++  uint8_t update_count = 0;
+ 
+   uint64_t ttp_pops = 0;
+ };
+--- a/sim/simx/rtu/rtu_walker.cpp
++++ b/sim/simx/rtu/rtu_walker.cpp
+@@ -424,12 +424,32 @@
+ #endif
+ 
+       // These offsets come straight from the received parent; no ray-box result is used.
++      const uint64_t parent = sv.base_line + sv.byte_off + uint64_t(current);
++      int predicted = -1;
+       if (decode_now) {
++        if (sv.history) {
++          predicted = sv.history->predict(parent);
++          sv.history_lookup |= predicted != -2;
++          if (predicted >= 0 && sv.reorder_children && unsigned(predicted) < nv.n_children
++              && nv.child_offsets[predicted] != kVxBvhChildEmpty) {
++            offer_line(*sv.decoded_hints, nv.child_offsets[predicted] & kVxBvhChildOffsetMask);
++            if (!sv.decoded_hints->empty()) {
++              for (unsigned i = 0; i < unsigned(predicted); ++i) {
++                if (nv.child_offsets[i] == kVxBvhChildEmpty) continue;
++                const auto offset = nv.child_offsets[i] & kVxBvhChildOffsetMask;
++                const auto line = sv.base_line + ((uint64_t(sv.byte_off) + offset) & kRtuLineMask);
++                if (sv.lines->count(line)) continue;
++                sv.history->ranked_different += line != sv.decoded_hints->front();
++                break;
++              }
++            }
++          }
++        }
+         for (unsigned i = 0; i < nv.n_children && sv.decoded_hints->size() < 2; ++i)
+           if (nv.child_offsets[i] != kVxBvhChildEmpty)
+             offer_line(*sv.decoded_hints, nv.child_offsets[i] & kVxBvhChildOffsetMask);
+       }
+-      struct ChildHit { uint32_t offset; float t_near; };
++      struct ChildHit { uint32_t offset; float t_near; uint8_t index; };
+       ChildHit hits[kVxBvhMaxWidth];
+       uint32_t hit_count = 0;
+       for (uint32_t i = 0; i < nv.n_children; ++i) {
+@@ -447,7 +467,7 @@
+         if (!ray_box(rel_mn, rel_mx, inv, ctx.tmin, ctx.best_t, t_near)) {
+           continue;
+         }
+-        hits[hit_count++] = { child_off, t_near };
++        hits[hit_count++] = { child_off, t_near, uint8_t(i) };
+       }
+       // Insertion-sort children by t_near (nearest-first traversal).
+       for (uint32_t i = 1; i < hit_count; ++i) {
+@@ -473,6 +493,20 @@
+       }
+       if (descend) {
+         if (sv.ranked_hints && ++sv.descents > sv.previous_descents) {
++          if (sv.history) {
++            // These choices are retained locally until the modeled tests retire.
++            if (sv.update_count < sv.retire_updates->size())
++              (*sv.retire_updates)[sv.update_count++] = {parent, hits[dsc].index};
++            else
++              ++sv.history->dropped_updates;
++            if (predicted >= 0) {
++              ++sv.history->evaluated;
++              sv.history->correct += predicted == hits[dsc].index;
++              unsigned first = 0;
++              while (first < nv.n_children && nv.child_offsets[first] == kVxBvhChildEmpty) ++first;
++              sv.history->static_correct += first == hits[dsc].index;
++            }
++          }
+           // Publish only when the modeled box tests have retired. The selected
+           // branch and its nearest stack sibling can both be justified then.
+           offer_line(*sv.ranked_hints, hits[dsc].offset);
+--- a/sim/simx/rtu/rtu_core.cpp
++++ b/sim/simx/rtu/rtu_core.cpp
+@@ -22,6 +22,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
++#include <stdexcept>
+ #include "rtu_types.h"
+ #include "rtu_isect.h"       // BoxPe / TriPe pipeline depths
+ #include "rtu_walker.h"      // FlatWalker / Bvh4Walker
+@@ -257,6 +258,14 @@
+                    (unsigned long long)mem_engine_.prefetches_completed(),
+                    mem_engine_.prefetch_budget(), mem_engine_.occupancy_limit(),
+                    (unsigned long long)mem_engine_.pressure_deferrals());
++      std::fprintf(stderr, "[history] ch_mode=%d ch_reads=%llu ch_hits=%llu ch_conflicts=%llu "
++                   "ch_writes=%llu ch_dropped=%llu ch_evaluated=%llu ch_correct=%llu "
++                   "ch_static_correct=%llu ch_changed=%llu\n", history_mode_,
++                   (unsigned long long)history_.reads, (unsigned long long)history_.tag_hits,
++                   (unsigned long long)history_.blocked_reads, (unsigned long long)history_.writes,
++                   (unsigned long long)history_.dropped_updates, (unsigned long long)history_.evaluated,
++                   (unsigned long long)history_.correct, (unsigned long long)history_.static_correct,
++                   (unsigned long long)history_.ranked_different);
+       std::fprintf(stderr, "[rtu-stats] pf_buffer_hits=%llu pf_flight_joins=%llu\n",
+                    (unsigned long long)mem_engine_.pf_buffer_hits(),
+                    (unsigned long long)mem_engine_.pf_flight_joins());
+@@ -314,10 +323,12 @@
+     last_signature_ = 0;
+     rr_exec_ = 0;
+     hint_turn_ = 0;
++    history_ = {};
+     step_cycles_left_   = 0;
+   }
+ 
+   void tick() {
++    if (history_mode_) history_.start_tick();
+     mem_engine_.drain_mem_rsp();
+     drain_requests();
+     promote_slots();
+@@ -572,6 +583,11 @@
+       if (early_enabled_) {
+         sv.decode_ready = cx.need_decode;
+         sv.previous_descents = cx.descents;
++        if (history_mode_) {
++          sv.history = &history_;
++          sv.reorder_children = history_mode_ == 2;
++          sv.retire_updates = &cx.retire_updates;
++        }
+         // A new decode can replace stale hints waiting at this context's port.
+         cx.decoded_hints.clear();
+         cx.ranked_hints.clear();
+@@ -593,7 +609,8 @@
+       if (early_enabled_) {
+         cx.need_decode = sv.need_decode;
+         cx.descents = sv.descents;
+-        cx.decode_delay = 3;
++        cx.update_count = sv.update_count;
++        cx.decode_delay = 3 + unsigned(sv.history_lookup);
+       }
+       for (uint64_t line : candidates) {
+         if (!sv.miss || line != sv.miss_line)
+@@ -694,6 +711,10 @@
+       if (cx.pe_lat > 0) --cx.pe_lat;
+       if (cx.pe_lat == 0) {
+         cx.state = cx.next_state;
++        if (history_mode_) {
++          for (uint8_t u = 0; u < cx.update_count; ++u) history_.train(cx.retire_updates[u]);
++          cx.update_count = 0;
++        }
+         if (early_enabled_ && cx.next_state == CtxState::REQ) {
+           for (uint64_t hint : cx.ranked_hints) {
+             if (hint != cx.req_addr && cx.decoded_hints.size() < 4)
+@@ -845,6 +866,14 @@
+   Bvh4Walker           bvh4_walker_;
+ #endif
+   MemoryEngine         mem_engine_;
++  ChildHistory history_;
++  const int history_mode_ = [] {
++    const char* mode = std::getenv("VX_RTU_CHILD_HISTORY");
++    if (!mode || !*mode) return 0;
++    if (std::strcmp(mode, "delay") == 0) return 1;
++    if (std::strcmp(mode, "rank") == 0) return 2;
++    throw std::invalid_argument("VX_RTU_CHILD_HISTORY expects delay or rank");
++  }();
+   size_t hint_turn_ = 0;
+   const bool early_enabled_ = std::getenv("VX_RTU_EARLY_HINTS") != nullptr;
+   const bool ttp_enabled_ = [] {

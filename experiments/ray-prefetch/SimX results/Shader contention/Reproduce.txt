@@ -1,0 +1,45 @@
+Whole-GPU shader contention experiment
+
+Use a Linux checkout containing the final Vortex project changes and its RV32
+toolchain. Work on a separate copy of the checkout. The two small patches add
+the benchmark and passive shared-port counters. Run from the source root,
+setting study to the absolute path of this experiment folder.
+
+    repo="$PWD"
+    study="/path/to/Final Project/SimX results/Shader contention"
+    git apply --check "$study/shader-work.patch" "$study/overlap.patch"
+    git apply "$study/shader-work.patch" "$study/overlap.patch"
+
+Point VORTEX_TOOLS at the installed RV32 toolchain. Set THIRD_PARTY_DIR if
+using previously built Vortex dependencies from another tree. For each rate
+in 800 and 400, configure and build in its own directory. From the source root:
+
+    rate=800
+    build="$repo/build-shader-$rate"
+    mkdir -p "$build"
+    (cd "$build" && "$repo/configure" --xlen=32 --tooldir="$VORTEX_TOOLS")
+    flags="-DVX_CFG_EXT_RTU_ENABLE -DVX_CFG_RTU_BVH_WIDTH=4 -DVX_CFG_RTCACHE_SIZE=256 -DVX_CFG_PLATFORM_MEMORY_DATA_RATE=$rate -DPERF_ENABLE"
+    make -C "$build/sw/runtime/stub" -j8
+    make -C "$build/sw/kernel" -j8
+    make -C "$build/tests/raytracing/rt_raycast" -j8 "CONFIGS=$flags" runtime-simx all
+    python3 "$study/run.py" "$repo" "$build" "$PWD/reproduced/$rate"
+    python3 "$study/compare.py" "$PWD/reproduced/$rate"
+
+Repeat with rate=400. Each run uses a fresh process, Ramulator, a 32 by 24
+framebuffer, and the same binary for both policies. With Python and matplotlib
+installed, regenerate the main figure after running both rates:
+
+    python3 "$study/plot.py" "$PWD/reproduced"
+
+For the supplementary meshes, generate the inputs in a separate source-shaped
+directory and reuse the same 800 MT/s executable:
+
+    meshes="$PWD/reproduced/meshes"
+    python3 "$study/extra-mesh-800/make_extra_meshes.py" "$meshes"
+    python3 "$study/run.py" "$meshes" "$repo/build-shader-800" "$PWD/reproduced/extra-mesh-800" --scenes torus144 ellipsoid168
+    python3 "$study/compare.py" "$PWD/reproduced/extra-mesh-800"
+
+In each profile, runs.csv records one simulation per row, pairs.csv matches the
+two policies and logs.zip contains one complete stdout/stderr log per run.
+Negative percentage changes in pairs.csv indicate fewer kernel cycles under
+the gate, using fixed-budget cycles as the denominator.

@@ -1,0 +1,115 @@
+--- a/history_core_tb.sv
++++ b/history_core_tb.sv
+@@ -2,7 +2,7 @@
+ 
+ // One ray through a real Vortex RT core. The external memory deliberately has
+ // no cache. Only the tested RTL can retain or forward a speculative fill.
+-module parent_core_tb;
++module history_core_tb;
+     import VX_gpu_pkg::*;
+     import VX_rtu_pkg::*;
+     localparam LANES = `VX_CFG_NUM_THREADS;
+@@ -36,6 +36,11 @@
+ 
+     reg [31:0] hit_t=0, geom='1, prim='1;
+     integer expected_geom;
++    integer finished=0, ray_number=0, trainings=0, first_port_line=-1, ray_hint_count=0;
++    integer first_candidate=-1, second_candidate=-1, last_box=-1;
++    wire teach_event = core.scheduler.g_ttp.child_history.teach;
++    wire lookup_event = core.scheduler.g_ttp.child_history.lookup;
++    wire [1:0] learned_child = core.scheduler.g_ttp.child_history.selected;
+     function automatic [31:0] triangle_z(input integer idx);
+         case (idx)
+             0: return 32'h3f800000;
+@@ -85,6 +90,8 @@
+         ray.arm_data='0; ray.req_data='0;
+         repeat (4) @(negedge clk);
+         reset=0;
++        for (int r=0; r<3; r++) begin
++        ray_number=r;
+         ray.arm_data.mask=1; ray.arm_data.cull_mask=16'hff;
+         ray.arm_data.scene_base=memory_base*64;
+         ray.arm_valid=1;
+@@ -101,12 +108,27 @@
+             @(negedge clk);
+         end
+         ray.req_valid=0;
++        wait(finished==r+1);
++        repeat(5) @(negedge clk);
++        end
++        $finish;
+     end
+ 
+     always @(posedge clk) begin
+         ticks<=ticks+1;
+         if (!reset) begin
+-            if (ray.arm_valid && ray.arm_ready) start_cycle<=ticks;
++            if (ray.arm_valid && ray.arm_ready) begin
++                start_cycle<=ticks; first_candidate<=-1; second_candidate<=-1;
++                first_port_line<=-1; ray_hint_count<=0; last_box<=-1; trainings<=0;
++            end
++            if (teach_event) begin
++                if (mask==0 || int'(learned_child)!=expected_geom || last_box<0 || last_box>=ticks)
++                    $fatal(1,"training must follow real box result and name selected child");
++                trainings<=trainings+1;
++            end
++            if (lookup_event && int'(core.scheduler.g_ttp.child_history.parent)!=memory_base*64+root_offset)
++                $fatal(1,"wrong byte address at parent lookup");
++
+             case ({req_fire,rsp_fire})
+                 2'b10:count<=count+1;
+                 2'b01:count<=count-1;
+@@ -119,6 +141,7 @@
+                 due[tail]<=ticks+latency; tail<=(tail+1)%QDEPTH;
+                 if (mem.req_data.tag.value[RTCACHE_TAG_ID_BITS-1]) begin
+                     hints<=hints+1;
++                    if (first_port_line<0) first_port_line<=int'(memory_local)-first_leaf;
+                     if (memory_local>=first_leaf && hint_at[memory_local-first_leaf]<0)
+                         hint_at[memory_local-first_leaf]<=ticks;
+                 end else demands<=demands+1;
+@@ -126,11 +149,15 @@
+             if (rsp_fire) head<=(head+1)%QDEPTH;
+             if (scheduler_read && demand_local>=first_leaf && demand_local<first_leaf+4
+                 && demand_at[demand_local-first_leaf]<0) demand_at[demand_local-first_leaf]<=ticks;
+-            if (core.scheduler.box_valid_out && first_box<0) first_box<=ticks;
++            if (core.scheduler.box_valid_out) begin
++                if (first_box<0) first_box<=ticks;
++                if (last_box<0) last_box<=ticks;
++            end
+ `ifdef VX_CFG_RTU_EARLY_HINT
+             if (core.scheduler.g_ttp.parent_hint_valid) begin
+-                if ((32'(core.scheduler.g_ttp.parent_hint_line) != memory_base+first_leaf+observed)
+-                    || observed>=2) $fatal(1,"incorrect registered parent-derived line");
++                if (ray_hint_count==0) first_candidate<=int'(core.scheduler.g_ttp.parent_hint_line)-memory_base-first_leaf;
++                if (ray_hint_count==1) second_candidate<=int'(core.scheduler.g_ttp.parent_hint_line)-memory_base-first_leaf;
++                ray_hint_count<=ray_hint_count+1;
+                 observed<=observed+1;
+             end
+ `endif
+@@ -152,14 +179,19 @@
+                                      || hit_t!=triangle_z(expected_geom))
+                             $fatal(1,"wrong hit: status=%h geom=%d t=%h expected geom=%d",ray.win_data.data[0],geom,hit_t,expected_geom);
+ `ifdef VX_CFG_RTU_EARLY_HINT
+-                        if (observed!=2 || hint_at[0]<0 || hint_at[0]>=first_box)
+-                            $fatal(1,"initial hint did not reach the port before box results, %d %d",hint_at[0],first_box);
+-                        if ((mask & 1)!=0 && (demand_at[0]<0 || hint_at[0]>=demand_at[0]))
+-                            $fatal(1,"early child request did not lead demand");
++                        if (ray_hint_count!=2 || trainings!=(mask!=0 ? 1 : 0))
++                            $fatal(1,"expected two candidates and one training per hit only");
++                        if (first_candidate!= ((ray_number==0 || mask==0) ? 0 : expected_geom)
++                            || second_candidate!= ((ray_number==0 || mask==0 || expected_geom==0) ? 1 : 0))
++                            $fatal(1,"wrong ordered pair on ray %0d: got %0d %0d expected prior child %0d",
++                                   ray_number,first_candidate,second_candidate,expected_geom);
++                        if (first_port_line!=first_candidate)
++                            $fatal(1,"candidate %0d did not become first external prefetch (%0d)",first_candidate,first_port_line);
+ `endif
+-                        $display("PASS latency=%0d split=%0d mask=%0d cycles=%0d demands=%0d prefetches=%0d hits=%0d joins=%0d parent_candidates=%0d first_hint=%0d first_box=%0d first_child0_demand=%0d status=%h geom=%0d t=%h",
+-                            latency,layout,mask,ticks-start_cycle,demands,hints,served,joined,observed,hint_at[0],first_box,demand_at[0],ray.win_data.data[0],geom,hit_t);
+-                        $finish;
++                        $display("PASS history-core ray=%0d split=%0d mask=%0d latency=%0d first_hint=%0d second_hint=%0d first_ext_pf=%0d trainings=%0d status=%h geom=%0d t=%h",
++                            ray_number,layout,mask,latency,first_candidate,second_candidate,first_port_line,
++                            trainings,ray.win_data.data[0],geom,hit_t);
++                        finished<=finished+1;
+                     end
+                     default:;
+                 endcase

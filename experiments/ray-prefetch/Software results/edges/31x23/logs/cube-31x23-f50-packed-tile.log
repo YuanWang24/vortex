@@ -1,0 +1,14 @@
+loaded /home/lhr/cs254a-experiments/rtl-raycast-BZgQjP/vortex/tests/regression/raycast/assets/cube.obj: 12 triangles
+CW-BVH4: 17 nodes, 1008 bytes
+CONFIGS: num_threads=4, num_warps=4, num_cores=1, num_clusters=1, socket_size=1, local_mem_base=0xfffc0000, num_barriers=8
+render 31x23 on RTU
+[VXDRV] Warning: CP has not retired a command in 10s.
+[VXDRV]   Q_SEQNUM=26 target=27 CP_CTRL=0x00000001 CP_STATUS=0x00000001 Q_ERROR=0x00000000
+[VXDRV]   RING_BASE=0x000056969ff42c00 HEAD_ADDR=0x000056969ff52cc0 CMPL_ADDR=0x000056969ff3f4c0
+[VXDRV]   RING_SIZE_LOG2=16 Q_CONTROL=0x00000001 Q_TAIL=0x00000000000006c0
+[VXDRV]   The ring was accepted but nothing is executing. Set VORTEX_CP_POLL_TIMEOUT_S=<sec> to abort instead of spinning.
+compare: maxdiff=0 mismatched=0/713 (0%)
+wrote output.ppm and reference.ppm
+PERF: rtu: rays=713, hits=195 (rate=27%), box_tests=5198 (7.3/ray), tri_tests=520 (0.7/ray), callbacks=0, busy=79021 (util=54%); rtcache: reqs=1843 (2.6/ray), miss=41 (hit=98%)
+PERF: instrs=38388, cycles=147499, IPC=0.260
+PASSED!

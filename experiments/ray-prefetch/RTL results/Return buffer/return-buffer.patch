@@ -1,0 +1,219 @@
+--- a/hw/rtl/rtu/VX_rtu_core.sv
++++ b/hw/rtl/rtu/VX_rtu_core.sv
+@@ -276,6 +276,49 @@
+         ("invalid RT prefetch occupancy threshold"))
+     wire [CTX_TAG_W:0] request_tag;
+     wire [CTX_TAG_W:0] response_tag = (CTX_TAG_W+1)'(cache_bus_w.rsp_data.tag.value);
++    wire issue_demand_valid;
++    wire issue_demand_ready;
++    wire cache_demand_ready;
++    wire candidate_saved;
++`ifdef VX_CFG_RTU_PF_BUFFER
++    `STATIC_ASSERT((`VX_CFG_RTU_TTP_BUDGET == 1), ("prefetch return buffer supports one outstanding prefetch"))
++    VX_rtu_prefetch_buffer #(
++        .LINE_W (RTU_LINE_ADDRW),
++        .DATA_W (LINE_BITS),
++        .TAG_W  (CTX_TAG_W)
++    ) prefetch_buffer (
++        .clk                (clk),
++        .reset              (reset),
++        .req_valid          (m_req_valid),
++        .req_line           (demand_line),
++        .req_tag            (m_req_tag),
++        .req_ready          (m_req_ready),
++        .issue_demand_valid (issue_demand_valid),
++        .issue_demand_ready (issue_demand_ready),
++        .candidate_line     (candidate_line),
++        .candidate_saved    (candidate_saved),
++        .pf_issue_fire      (cache_bus_w.req_valid && cache_bus_w.req_ready && request_tag[CTX_TAG_W]),
++        .pf_issue_line      (cache_bus_w.req_data.addr),
++        .pf_return_fire     (cache_bus_w.rsp_valid && response_tag[CTX_TAG_W]),
++        .pf_return_data     (cache_bus_w.rsp_data.data),
++        .cache_demand_valid (cache_bus_w.rsp_valid && !response_tag[CTX_TAG_W]),
++        .cache_demand_tag   (CTX_TAG_W'(response_tag)),
++        .cache_demand_data  (cache_bus_w.rsp_data.data),
++        .cache_demand_ready (cache_demand_ready),
++        .rsp_valid          (m_rsp_valid),
++        .rsp_tag            (m_rsp_tag),
++        .rsp_data           (m_rsp_data),
++        .rsp_ready          (m_rsp_ready)
++    );
++`else
++    assign issue_demand_valid = m_req_valid;
++    assign m_req_ready = issue_demand_ready;
++    assign cache_demand_ready = m_rsp_ready;
++    assign candidate_saved = 1'b0;
++    assign m_rsp_valid = cache_bus_w.rsp_valid && !response_tag[CTX_TAG_W];
++    assign m_rsp_data = cache_bus_w.rsp_data.data;
++    assign m_rsp_tag = CTX_TAG_W'(cache_bus_w.rsp_data.tag.value);
++`endif
+     VX_rtu_prefetch_issue #(
+         .NUM_CTX   (NUM_CTX),
+         .BUDGET    (`VX_CFG_RTU_TTP_BUDGET),
+@@ -284,12 +327,12 @@
+     ) prefetch_issue (
+         .clk             (clk),
+         .reset           (reset),
+-        .candidate_valid (candidate_valid),
++        .candidate_valid (candidate_valid && !candidate_saved),
+         .candidate_line  (candidate_line),
+-        .demand_valid    (m_req_valid),
++        .demand_valid    (issue_demand_valid),
+         .demand_line     (demand_line),
+         .demand_tag      (m_req_tag),
+-        .demand_ready    (m_req_ready),
++        .demand_ready    (issue_demand_ready),
+         .cache_ready     (cache_bus_w.req_ready),
+         .cache_valid     (cache_bus_w.req_valid),
+         .cache_line      (cache_bus_w.req_data.addr),
+@@ -298,8 +341,7 @@
+         .response_tag    (response_tag)
+     );
+     assign cache_bus_w.req_data.tag.value = CACHE_TAG_VALUE_W'(request_tag);
+-    assign cache_bus_w.rsp_ready = response_tag[CTX_TAG_W] || m_rsp_ready;
+-    assign m_rsp_valid = cache_bus_w.rsp_valid && !response_tag[CTX_TAG_W];
++    assign cache_bus_w.rsp_ready = response_tag[CTX_TAG_W] || cache_demand_ready;
+ `else
+     assign cache_bus_w.req_valid = m_req_valid;
+     assign cache_bus_w.req_data.addr = demand_line;
+@@ -307,14 +349,14 @@
+     assign m_req_ready = cache_bus_w.req_ready;
+     assign cache_bus_w.rsp_ready = m_rsp_ready;
+     assign m_rsp_valid = cache_bus_w.rsp_valid;
++    assign m_rsp_data = cache_bus_w.rsp_data.data;
++    assign m_rsp_tag = CTX_TAG_W'(cache_bus_w.rsp_data.tag.value);
+ `endif
+     assign cache_bus_w.req_data.rw      = 1'b0;
+     assign cache_bus_w.req_data.data    = '0;
+     assign cache_bus_w.req_data.byteen  = {RTU_LINE_SIZE{1'b1}};
+     assign cache_bus_w.req_data.tag.uuid  = '0;
+     assign cache_bus_w.req_data.attr    = '0;
+-    assign m_rsp_data  = cache_bus_w.rsp_data.data;
+-    assign m_rsp_tag   = CTX_TAG_W'(cache_bus_w.rsp_data.tag.value);
+     `UNUSED_VAR (cache_bus_w.rsp_data.tag.uuid)
+ 
+     // ── the req channel: RAY beats, and the CONTINUE ──────────────────
+--- /dev/null
++++ b/hw/rtl/rtu/VX_rtu_prefetch_buffer.sv
+@@ -0,0 +1,121 @@
++// One outstanding prefetch, 32 x 64-byte FIFO. The scene is read-only in a reset epoch.
++// Addresses at these ports identify entire cache lines, in the same units as the RT cache.
++module VX_rtu_prefetch_buffer #(
++    parameter LINE_W = 26,
++    parameter DATA_W = 512,
++    parameter TAG_W = 2
++) (
++    input  wire                 clk,
++    input  wire                 reset,
++    input  wire                 req_valid,
++    input  wire [LINE_W-1:0]    req_line,
++    input  wire [TAG_W-1:0]     req_tag,
++    output wire                 req_ready,
++    output wire                 issue_demand_valid,
++    input  wire                 issue_demand_ready,
++    input  wire [LINE_W-1:0]    candidate_line,
++    output reg                  candidate_saved,
++
++    input  wire                 pf_issue_fire,
++    input  wire [LINE_W-1:0]    pf_issue_line,
++    input  wire                 pf_return_fire,
++    input  wire [DATA_W-1:0]    pf_return_data,
++    input  wire                 cache_demand_valid,
++    input  wire [TAG_W-1:0]     cache_demand_tag,
++    input  wire [DATA_W-1:0]    cache_demand_data,
++    output wire                 cache_demand_ready,
++    output wire                 rsp_valid,
++    output wire [TAG_W-1:0]     rsp_tag,
++    output wire [DATA_W-1:0]    rsp_data,
++    input  wire                 rsp_ready
++);
++    localparam ENTRIES = 32;
++    localparam INDEX_W = $clog2(ENTRIES);
++    reg [ENTRIES-1:0] valid;
++    reg [LINE_W-1:0] tags [0:ENTRIES-1];
++    reg [DATA_W-1:0] lines [0:ENTRIES-1];
++    reg [INDEX_W-1:0] victim;
++    reg inflight, joined;
++    reg [LINE_W-1:0] flight_line;
++    reg [TAG_W-1:0] joined_tag;
++
++    reg local_valid, external_locked;
++    reg [TAG_W-1:0] local_tag;
++    reg [DATA_W-1:0] local_data;
++    reg hit, already_saved;
++    reg [INDEX_W-1:0] hit_index;
++    always @(*) begin
++        candidate_saved = 1'b0;
++        hit = 1'b0;
++        hit_index = '0;
++        already_saved = 1'b0;
++        for (int i = 0; i < ENTRIES; ++i) begin
++            if (valid[i] && tags[i] == req_line) begin
++                hit = 1'b1;
++                hit_index = INDEX_W'(i);
++            end
++            candidate_saved |= valid[i] && tags[i] == candidate_line;
++            already_saved |= valid[i] && tags[i] == flight_line;
++        end
++    end
++
++    // A previously stalled external response retains its grant. This also keeps
++    // returned data and context tag stable under output back-pressure.
++    wire select_local = local_valid && !external_locked;
++    assign cache_demand_ready = !select_local && rsp_ready;
++    assign rsp_valid = select_local || cache_demand_valid;
++    assign rsp_tag = select_local ? local_tag : cache_demand_tag;
++    assign rsp_data = select_local ? local_data : cache_demand_data;
++
++    wire flight_match = inflight && flight_line == req_line;
++    wire use_local = hit || flight_match;
++    // A joined demand reserves a local response slot until its prefetch returns.
++    // Other misses can still use the ordinary demand path, with their own context tags.
++    wire local_space = !joined && (!local_valid || (select_local && rsp_ready));
++    assign req_ready = use_local ? local_space : issue_demand_ready;
++    assign issue_demand_valid = req_valid && !use_local;
++    wire hit_fire = req_valid && req_ready && hit;
++    wire join_fire = req_valid && req_ready && !hit && flight_match;
++    wire fill_new = pf_return_fire && inflight && !already_saved;
++
++    always @(posedge clk) begin
++        if (reset) begin
++            valid <= '0;
++            victim <= '0;
++            inflight <= 1'b0;
++            joined <= 1'b0;
++            local_valid <= 1'b0;
++            external_locked <= 1'b0;
++        end else begin
++            external_locked <= !select_local && cache_demand_valid && !rsp_ready;
++            if (select_local && rsp_ready)
++                local_valid <= 1'b0;
++            if (pf_return_fire)
++                inflight <= 1'b0;
++            if (pf_issue_fire) begin
++                inflight <= 1'b1;
++                flight_line <= pf_issue_line;
++            end
++            if (fill_new) begin
++                valid[victim] <= 1'b1;
++                tags[victim] <= flight_line;
++                lines[victim] <= pf_return_data;
++                victim <= victim + 1'b1;
++            end
++            if (join_fire) begin
++                joined <= 1'b1;
++                joined_tag <= req_tag;
++            end
++            if (pf_return_fire && inflight && (joined || join_fire)) begin
++                local_valid <= 1'b1;
++                local_tag <= joined ? joined_tag : req_tag;
++                local_data <= pf_return_data;
++                joined <= 1'b0;
++            end else if (hit_fire) begin
++                local_valid <= 1'b1;
++                local_tag <= req_tag;
++                local_data <= lines[hit_index];
++            end
++        end
++    end
++endmodule

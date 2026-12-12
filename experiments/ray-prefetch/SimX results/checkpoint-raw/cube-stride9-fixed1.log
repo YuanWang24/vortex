@@ -1,0 +1,16 @@
+loaded /tmp/cs254-ttp-checkpoint/tests/regression/raycast/assets/cube.obj: 12 triangles
+CW-BVH4: 17 nodes, 1008 bytes
+render 32x24 on RTU
+compare: maxdiff=0 mismatched=0/768 (0%)
+wrote output.ppm and reference.ppm
+PERF: rtu: rays=768, hits=210 (rate=27%), box_tests=5598 (7.3/ray), tri_tests=558 (0.7/ray), callbacks=0, busy=114034 (util=36%); rtcache: reqs=3699 (4.8/ray), miss=2600 (hit=30%)
+PERF: instrs=103598, cycles=316871, IPC=0.327
+[rtu-stats] ttp_issued=194 ttp_completed=194
+[rtu-stats] slots=1 ctx=4 merge=0
+[rtu-stats] traces=192 rays=768 rays_hit=210 rays_miss=558
+[rtu-stats] mem_reads=3505 fetches_merged=0 mshr_full=0
+[rtu-stats] bvh_nodes=1610 bvh_leaves=558 box_tests=5598 tri_tests=558
+[rtu-stats] busy_ticks=114034 front_end_ticks=20910 mem_issue_ticks=3699
+[rtu-stats] slot_busy_ticks=116311 ctx_bound_ticks=300791 ctx_active_ticks=229102
+[rtu-stats] cb_ahs=0 cb_chs=0 cb_miss=0 cb_is=0 reform=0
+PASSED!

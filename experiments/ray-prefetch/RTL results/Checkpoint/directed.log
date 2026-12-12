@@ -1,0 +1,8 @@
+Verilator 5.050 2026-07-01 rev v5.050
+ccbf1f105b07e22306510d229bb3f8db03771335
+make JOBS=4 check-control
+PASS: stack lookahead, BLAS floor, per-context reset, demand priority, threshold, retry, budget, duplicate suppression, tagged returns
+make JOBS=4 check-core TTP_FLAGS=
+PASS full RT core: closest geometry=0, t=1.0, demand reads=10, prefetch reads=0
+make JOBS=4 check-core
+PASS full RT core: closest geometry=0, t=1.0, demand reads=10, prefetch reads=2

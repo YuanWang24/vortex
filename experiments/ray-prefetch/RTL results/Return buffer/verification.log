@@ -1,0 +1,5 @@
+Command: OBJCACHE= VERILATOR=/home/lhr/cs254a-experiments/rtl-tools-v3.0.2/verilator/bin/verilator bash run.sh
+Exit status: 0
+Verilator 5.050 2026-07-01 rev v5.050
+PASS return buffer: 893 assertions, 78 full-line response observations, 6 stalled cycles checked, 673 clocks
+- /mnt/d/lhr/CS254A/Final Project/RTL results/Return buffer/return_buffer_tb.sv:132: Verilog $finish

@@ -1,0 +1,4 @@
+layout,order,scenes,gm_speedup,faster,slower,speedup_min,speedup_max,total_requests,total_misses,gm_scene_size_ratio
+packed,raster,1,1.0,0,0,1.0,1.0,119,38,1.0
+packed,tile,1,0.8040633084766398,0,1,0.8040633084766398,0.8040633084766398,123,39,1.0
+top2,tile,1,0.8071957833626155,0,1,0.8071957833626155,0.8071957833626155,133,60,1.119047619047619

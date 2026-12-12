@@ -1,0 +1,19 @@
+loaded /tmp/cs254-ttp-final/tests/regression/raycast/assets/cone.obj: 62 triangles
+CW-BVH4: 83 nodes, 4832 bytes
+render 32x24 on RTU
+compare: maxdiff=0 mismatched=0/768 (0%)
+wrote output.ppm and reference.ppm
+PERF: rtu: rays=768, hits=88 (rate=11%), box_tests=9082 (11.8/ray), tri_tests=1608 (2.1/ray), callbacks=0, busy=148023 (util=67%); rtcache: reqs=6922 (9.0/ray), miss=459 (hit=93%)
+PERF: instrs=37907, cycles=219363, IPC=0.173
+[rtu-stats] rtcache_fill_replacements=192
+[rtu-stats] ttp_issued=781 ttp_completed=781 ttp_budget=2 ttp_occ_limit=2 ttp_pressure_deferrals=408
+[rtu-stats] pf_demand_before_response=5 pf_demand_after_response=326
+[rtu-stats] peak_rtu_mshr=4 outstanding_entry_ticks=45159 queued_candidate_ticks=670
+[rtu-stats] slots=1 ctx=4 merge=0
+[rtu-stats] traces=192 rays=768 rays_hit=88 rays_miss=680
+[rtu-stats] mem_reads=6141 fetches_merged=0 mshr_full=0
+[rtu-stats] bvh_nodes=2281 bvh_leaves=1608 box_tests=9082 tri_tests=1608
+[rtu-stats] busy_ticks=148023 front_end_ticks=34720 mem_issue_ticks=6922
+[rtu-stats] slot_busy_ticks=150320 ctx_bound_ticks=460029 ctx_active_ticks=418995
+[rtu-stats] cb_ahs=0 cb_chs=0 cb_miss=0 cb_is=0 reform=0
+PASSED!

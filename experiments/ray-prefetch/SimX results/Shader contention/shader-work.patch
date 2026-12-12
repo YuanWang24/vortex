@@ -1,0 +1,205 @@
+--- a/tests/raytracing/rt_raycast/common.h
++++ b/tests/raytracing/rt_raycast/common.h
+@@ -95,7 +95,14 @@
+   vec3  light_color;
+   vec3  ambient_color;
+   vec3  background_color;
++  uint64_t shader_input_addr;
++  uint64_t shader_sums_addr;
++  uint32_t shader_reads;
++  uint32_t shader_after_wait;
+ } kernel_arg_t;
++
++// One input word per 64-byte cache line. Each pixel and sample own a distinct line.
++static constexpr uint32_t shader_words_per_line = 64 / sizeof(uint32_t);
+ 
+ // Pack a [0,1] float3 colour into 0x00RRGGBB.
+ static inline uint32_t pack_rgb(vec3 c) {
+--- a/tests/raytracing/rt_raycast/kernel.cpp
++++ b/tests/raytracing/rt_raycast/kernel.cpp
+@@ -39,6 +39,17 @@
+   return c;
+ }
+ 
++static uint32_t shader_checksum(const kernel_arg_t* arg, uint32_t pixel) {
++  const auto* input = (const volatile uint32_t*)((uintptr_t)arg->shader_input_addr);
++  const uint32_t pixels = arg->dst_width * arg->dst_height;
++  uint32_t sum = 2166136261u ^ pixel;
++  for (uint32_t sample = 0; sample < arg->shader_reads; ++sample) {
++    uint32_t word = input[(sample * pixels + pixel) * shader_words_per_line];
++    sum = (sum ^ word) * 16777619u;
++  }
++  return sum;
++}
++
+ __kernel void kernel_main(kernel_arg_t* arg) {
+   uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
+   uint32_t y = blockIdx.y;
+@@ -63,8 +74,20 @@
+   vx_ray_t ray = { {ro.x, ro.y, ro.z}, {rd.x, rd.y, rd.z}, 0.001f, 1e30f };
+   uintptr_t scene_ptr = arg->scene_addr;
+   uint32_t h   = vx_rt_wtrace(scene_ptr, 0u, VX_RT_FLAG_OPAQUE, 0xffu, &ray);
++  // Establish compiler ordering after the async trace, without adding a GPU instruction.
++  __asm__ volatile ("" : : "r"(h) : "memory");
++  const uint32_t pixel = x + y * arg->dst_width;
++  uint32_t sum = 0;
++  if (arg->shader_reads && !arg->shader_after_wait)
++    sum = shader_checksum(arg, pixel);
+   vx_hit_t hit;
+   uint32_t sts = vx_rt_wait(h, &hit);
++  if (arg->shader_reads) {
++    if (arg->shader_after_wait)
++      sum = shader_checksum(arg, pixel);
++    auto* sums = (uint32_t*)((uintptr_t)arg->shader_sums_addr);
++    sums[pixel] = sum;
++  }
+ 
+   uint32_t* fb = (uint32_t*)((uintptr_t)arg->dst_addr);
+   vec3 color;
+--- a/tests/raytracing/rt_raycast/main.cpp
++++ b/tests/raytracing/rt_raycast/main.cpp
+@@ -18,6 +18,7 @@
+ // intersector + shading. Writes both as PPM for inspection.
+ 
+ #include <iostream>
++#include <cstdlib>
+ #include <fstream>
+ #include <sstream>
+ #include <vector>
+@@ -304,6 +305,7 @@
+ // ── globals / cleanup ───────────────────────────────────────────────
+ vx_device_h device = nullptr;
+ vx_buffer_h scene_buf = nullptr, shade_buf = nullptr, fb_buf = nullptr;
++vx_buffer_h shader_input_buf = nullptr, shader_sums_buf = nullptr;
+ vx_queue_h  queue = nullptr;
+ vx_module_h module_ = nullptr;
+ vx_kernel_h kernel = nullptr;
+@@ -312,6 +314,8 @@
+     if (scene_buf) vx_buffer_release(scene_buf);
+     if (shade_buf) vx_buffer_release(shade_buf);
+     if (fb_buf)    vx_buffer_release(fb_buf);
++    if (shader_input_buf) vx_buffer_release(shader_input_buf);
++    if (shader_sums_buf) vx_buffer_release(shader_sums_buf);
+     if (kernel)    vx_kernel_release(kernel);
+     if (module_)   vx_module_release(module_);
+     if (queue)     vx_queue_release(queue);
+@@ -337,6 +341,8 @@
+   std::string obj = std::string(ASSETS_PATHS) + "/sphere.obj";
+   uint32_t W = 32, H = 24;
+   uint32_t row_stride = 0;
++  unsigned long shader_reads = 0;
++  bool shader_after_wait = false;
+   std::string out = "output.ppm";
+   for (int i = 1; i < argc; ++i) {
+     std::string a = argv[i];
+@@ -344,9 +350,25 @@
+     else if (a == "-w" && i+1 < argc) W = std::stoi(argv[++i]);
+     else if (a == "-h" && i+1 < argc) H = std::stoi(argv[++i]);
+     else if (a == "--row-stride" && i+1 < argc) row_stride = std::stoul(argv[++i]);
++    else if (a == "--shader-reads" && i+1 < argc) shader_reads = std::stoul(argv[++i]);
++    else if (a == "--shader-placement" && i+1 < argc) {
++      std::string placement = argv[++i];
++      if (placement != "overlap" && placement != "after-wait") {
++        std::cerr << "--shader-placement requires overlap or after-wait\n";
++        return 1;
++      }
++      shader_after_wait = placement == "after-wait";
++    }
+     else if (a == "-o" && i+1 < argc) out = argv[++i];
+   }
+ 
++  const uint64_t pixels = uint64_t(W) * H;
++  const uint32_t line_bytes = shader_words_per_line * sizeof(uint32_t);
++  if (pixels == 0 || pixels > UINT32_MAX / sizeof(uint32_t) || shader_reads > 64
++      || (shader_reads && pixels > UINT32_MAX / line_bytes / shader_reads)) {
++    std::cerr << "unsupported image size or shader read count (allowed 0..64)\n";
++    return 1;
++  }
+   std::vector<Tri> tris;
+   if (!load_obj(obj, tris)) return 1;
+   std::cout << "loaded " << obj << ": " << tris.size() << " triangles\n";
+@@ -381,6 +403,8 @@
+   kernel_arg_t arg = {};
+   arg.dst_width = W; arg.dst_height = H; arg.num_tris = (uint32_t)tris.size();
+   arg.row_stride = H ? row_stride % H : 0;
++  arg.shader_reads = uint32_t(shader_reads);
++  arg.shader_after_wait = shader_after_wait;
+   vec3 view_dir = v3norm(v3(0.4f, 0.35f, 1.0f));
+   arg.camera_pos = v3add(center, v3scale(view_dir, 2.6f * radius));
+   arg.camera_forward = v3norm(v3sub(center, arg.camera_pos));
+@@ -416,6 +440,40 @@
+                             (uint32_t)(shade_arr.size()*sizeof(tri_shade_t)),
+                             0, nullptr, nullptr));
+ 
++  // The host supplies the shader input and checks every pixel's output independently.
++  std::vector<uint32_t> expected(pixels), shader_input;
++  if (shader_reads) {
++    shader_input.resize(pixels * shader_reads * shader_words_per_line);
++    uint32_t random_state = 254;
++    for (uint32_t sample = 0; sample < shader_reads; ++sample) {
++      for (uint32_t pixel = 0; pixel < pixels; ++pixel) {
++        random_state = 1664525u * random_state + 1013904223u;
++        shader_input[(sample * pixels + pixel) * shader_words_per_line] = random_state;
++        if (!sample) expected[pixel] = 2166136261u ^ pixel;
++        expected[pixel] = (expected[pixel] ^ random_state) * 16777619u;
++      }
++    }
++    uint32_t input_bytes = uint32_t(shader_input.size() * sizeof(uint32_t));
++    RT_CHECK(vx_buffer_create(device, input_bytes, VX_MEM_READ, &shader_input_buf));
++    RT_CHECK(vx_buffer_address(shader_input_buf, &arg.shader_input_addr));
++    RT_CHECK(vx_enqueue_write(queue, shader_input_buf, 0, shader_input.data(),
++                              input_bytes, 0, nullptr, nullptr));
++    RT_CHECK(vx_buffer_create(device, fb_bytes, VX_MEM_WRITE, &shader_sums_buf));
++    RT_CHECK(vx_buffer_address(shader_sums_buf, &arg.shader_sums_addr));
++  }
++
++  if (arg.shader_input_addr % line_bytes != 0) {
++    std::cerr << "shader input must be cache-line aligned\n";
++    cleanup();
++    return 1;
++  }
++  // The optional SimX observer attributes only loads within this physical buffer.
++  if (setenv("VX_SHADER_BEGIN", std::to_string(arg.shader_input_addr).c_str(), 1)
++      || setenv("VX_SHADER_BYTES", std::to_string(shader_input.size() * sizeof(uint32_t)).c_str(), 1)) {
++    cleanup();
++    return 1;
++  }
++
+   RT_CHECK(vx_module_load_file(device, "kernel.vxbin", &module_));
+   RT_CHECK(vx_module_get_kernel(module_, "main", &kernel));
+ 
+@@ -439,7 +497,22 @@
+   std::vector<uint32_t> dev_img(W * H, 0);
+   RT_CHECK(vx_enqueue_read(queue, dev_img.data(), fb_buf, 0, fb_bytes, 1, &lev, &rev));
+   RT_CHECK(vx_event_wait_value(rev, 1, VX_TIMEOUT_INFINITE));
+-  vx_event_release(rev); vx_event_release(lev);
++  vx_event_release(rev);
++  uint32_t shader_mismatches = 0;
++  if (shader_reads) {
++    std::vector<uint32_t> actual(pixels);
++    vx_event_h sums_read = nullptr;
++    RT_CHECK(vx_enqueue_read(queue, actual.data(), shader_sums_buf, 0, fb_bytes, 1, &lev, &sums_read));
++    RT_CHECK(vx_event_wait_value(sums_read, 1, VX_TIMEOUT_INFINITE));
++    vx_event_release(sums_read);
++    for (uint32_t pixel = 0; pixel < pixels; ++pixel)
++      if (actual[pixel] != expected[pixel]) ++shader_mismatches;
++  }
++  vx_event_release(lev);
++  std::cout << "shader_reads_per_ray=" << shader_reads
++            << " shader_placement=" << (shader_after_wait ? "after-wait" : "overlap")
++            << " shader_pixels=" << (shader_reads ? pixels : 0)
++            << " shader_mismatches=" << shader_mismatches << "\n";
+ 
+   // ── CPU reference (brute force over the same triangles) ───────────
+   std::vector<uint32_t> ref_img(W * H, 0);
+@@ -486,6 +559,10 @@
+ 
+   // Allow a small fraction of edge pixels to differ (float rounding between
+   // x86 host and RISC-V softfloat flips a handful of silhouette samples).
++  if (shader_mismatches) {
++    std::cout << "FAILED (shader checksum mismatch)\n";
++    return 1;
++  }
+   if (frac > 0.03f) {
+     std::cout << "FAILED (too many mismatched pixels)\n";
+     return 1;

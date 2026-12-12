@@ -1,0 +1,3 @@
+loaded /tmp/cs254-shader-gpu-2tlBGS/vortex/tests/regression/raycast/assets/teapot.obj: 1024 triangles
+CW-BVH4: 1365 nodes, 79184 bytes
+scene exceeds 16 KB RTU pre-fetch budget; use a smaller mesh

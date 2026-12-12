@@ -1,0 +1,131 @@
+--- a/sim/simx/socket.cpp
++++ b/sim/simx/socket.cpp
+@@ -14,6 +14,7 @@
+ #include "socket.h"
+ #include <cstdio>
+ #include <cstdlib>
++#include <unordered_set>
+ #include "cache_cluster.h"
+ #include "core.h"
+ #include "cluster.h"
+@@ -286,6 +287,23 @@
+   #ifdef VX_CFG_EXT_RTU_ENABLE
+     constexpr uint32_t kRtuArbIdx = 2 + VX_CFG_EXT_TEX_ENABLED;
+     bind_unit_port(kRtuArbIdx, UMMU_RTCACHE_IDX, rtcache_->mem_req_out.at(0), rtcache_->mem_rsp_in.at(0));
++    if (std::getenv("VX_RTU_STATS") != nullptr) {
++      // Callbacks observe delivery into the arbiter and delivery back to its
++      // clients. A packet stays outstanding across any arbitration/DRAM delay.
++      sock_arb->ReqIn.at(1).tx_callback([this](const MemReq& r, uint64_t t) {
++        if (r.op == MemOp::LD && overlap_.is_shader_input(r.addr))
++          overlap_.arrive(overlap_.shader, r.tag, t);
++      });
++      sock_arb->RspOut.at(1).tx_callback([this](const MemRsp& r, uint64_t t) {
++        overlap_.complete(overlap_.shader, r.tag, t);
++      });
++      sock_arb->ReqIn.at(kRtuArbIdx).tx_callback([this](const MemReq& r, uint64_t t) {
++        if (r.op == MemOp::LD) overlap_.arrive(overlap_.rt, r.tag, t);
++      });
++      sock_arb->RspOut.at(kRtuArbIdx).tx_callback([this](const MemRsp& r, uint64_t t) {
++        overlap_.complete(overlap_.rt, r.tag, t);
++      });
++    }
+   #endif
+   #ifdef VX_CFG_EXT_DXA_ENABLE
+     constexpr uint32_t kDxaArbIdx = 2 + VX_CFG_EXT_TEX_ENABLED + VX_CFG_EXT_RTU_ENABLED;
+@@ -429,6 +447,23 @@
+ #endif
+   }
+ 
++#ifdef VX_CFG_EXT_RTU_ENABLE
++  void reset_overlap() { overlap_ = {}; }
++
++  void print_overlap() const {
++    const auto& o = overlap_;
++    std::fprintf(stderr, "[shader-overlap] overlap_shader_reads=%llu overlap_rt_reads=%llu "
++      "overlap_shader_ticks=%llu overlap_rt_ticks=%llu overlap_both_ticks=%llu "
++      "overlap_shader_request_ticks=%llu overlap_rt_request_ticks=%llu "
++      "overlap_unfinished=%zu overlap_duplicate_tags=%llu\n",
++      (unsigned long long)o.shader.requests, (unsigned long long)o.rt.requests,
++      (unsigned long long)o.shader.ticks, (unsigned long long)o.rt.ticks,
++      (unsigned long long)o.both_ticks, (unsigned long long)o.shader.request_ticks,
++      (unsigned long long)o.rt.request_ticks, o.shader.tags.size() + o.rt.tags.size(),
++      (unsigned long long)o.duplicate_tags);
++  }
++#endif
++
+   bool running() const {
+     for (auto& core : cores_) {
+       if (core->running())
+@@ -557,6 +592,54 @@
+   TexBusArbiter::Ptr      tex_bus_arb_;
+ #endif
+ #ifdef VX_CFG_EXT_RTU_ENABLE
++  struct PortOverlap {
++    struct Client {
++      std::unordered_set<uint64_t> tags;
++      uint64_t requests = 0, ticks = 0, request_ticks = 0;
++    };
++    Client shader, rt;
++    uint64_t last = 0, both_ticks = 0, duplicate_tags = 0;
++    uint64_t begin = 0, bytes = 0;
++    bool range_set = false;
++
++    bool is_shader_input(uint64_t addr) {
++      // The host learns this device address after device_open. VM is off for
++      // this experiment, so this is the downstream line address range, too.
++      if (!range_set) {
++        const char* base = std::getenv("VX_SHADER_BEGIN");
++        const char* size = std::getenv("VX_SHADER_BYTES");
++        if (!base || !size) return false;
++        begin = std::strtoull(base, nullptr, 0);
++        bytes = std::strtoull(size, nullptr, 0);
++        range_set = true;
++      }
++      return addr >= begin && addr - begin < bytes;
++    }
++
++    void advance(uint64_t t) {
++      const auto elapsed = t - last;
++      shader.request_ticks += elapsed * shader.tags.size();
++      rt.request_ticks += elapsed * rt.tags.size();
++      if (!shader.tags.empty()) shader.ticks += elapsed;
++      if (!rt.tags.empty()) rt.ticks += elapsed;
++      if (!shader.tags.empty() && !rt.tags.empty()) both_ticks += elapsed;
++      last = t;
++    }
++
++    void arrive(Client& c, uint64_t tag, uint64_t t) {
++      advance(t);
++      ++c.requests;
++      if (!c.tags.insert(tag).second) ++duplicate_tags;
++    }
++
++    void complete(Client& c, uint64_t tag, uint64_t t) {
++      if (c.tags.count(tag)) {
++        advance(t);
++        c.tags.erase(tag);
++      }
++    }
++  } overlap_;
++
+   RtuCore::Ptr            rtu_core_;
+   Cache::Ptr              rtcache_;
+   RtuBusArbiter::Ptr      rtu_bus_arb_;
+@@ -586,6 +669,7 @@
+ #ifdef VX_CFG_EXT_RTU_ENABLE
+   const char* stats = std::getenv("VX_RTU_STATS");
+   if (stats != nullptr && *stats) {
++    impl_->print_overlap();
+     const auto p = impl_->perf_stats();
+     std::fprintf(stderr, "[rtu-stats] rtcache_fill_replacements=%llu\n",
+                  (unsigned long long)p.rtcache.fill_replacements);
+@@ -595,6 +679,9 @@
+ }
+ 
+ void Socket::on_reset() {
++#ifdef VX_CFG_EXT_RTU_ENABLE
++  impl_->reset_overlap();
++#endif
+   // Cores are SimObjects; reset by SimPlatform.
+ }
+ 

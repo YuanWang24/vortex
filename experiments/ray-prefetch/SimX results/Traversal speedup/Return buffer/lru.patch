@@ -1,0 +1,42 @@
+--- a/sim/simx/rtu/rtu_memory.h
++++ b/sim/simx/rtu/rtu_memory.h
+@@ -111,6 +111,7 @@
+   const uint32_t buffer_entries_;
+   const bool also_save_demands_;
+   const bool second_chance_;
++  const bool lru_;
+   uint64_t pf_buffer_hits_ = 0, pf_flight_joins_ = 0;
+   const uint32_t prefetch_budget_;
+   const uint32_t occupancy_limit_;
+--- a/sim/simx/rtu/rtu_memory.cpp
++++ b/sim/simx/rtu/rtu_memory.cpp
+@@ -12,6 +12,7 @@
+ // limitations under the License.
+ 
+ #include "rtu_memory.h"
++#include <iterator>
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -49,6 +50,7 @@
+       perf_(perf), buffer_entries_(read_limit("VX_RTU_PF_BUFFER", 0)),
+       also_save_demands_(std::getenv("VX_RTU_DEMAND_BUFFER") != nullptr),
+       second_chance_(read_limit("VX_RTU_SECOND_CHANCE", 0) == 1),
++      lru_(std::getenv("VX_RTU_PF_LRU") != nullptr),
+       prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
+       occupancy_limit_(read_limit("VX_RTU_TTP_OCC_LIMIT", 0)),
+       track_reuse_(std::getenv("VX_RTU_STATS") != nullptr) {}
+@@ -110,7 +112,12 @@
+       if (saved != saved_.end()) {
+         Context& cx = contexts_[leader];
+         cx.lines[addr] = saved->data;
+-        if (second_chance_) saved->reused = true;
++        if (lru_) {
++          // Logical recency order. Data array size and fill bandwidth stay fixed.
++          std::rotate(saved, std::next(saved), saved_.end());
++        } else if (second_chance_) {
++          saved->reused = true;
++        }
+         cx.state = CtxState::PROBE;
+         ++pf_buffer_hits_;
+         if (track_reuse_ && completed_without_demand_.erase(addr)) ++demand_after_response_;

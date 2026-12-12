@@ -1,0 +1,17 @@
+loaded /tmp/cs254-ttp-final/tests/regression/raycast/assets/cone.obj: 62 triangles
+CW-BVH4: 83 nodes, 4832 bytes
+render 32x24 on RTU
+compare: maxdiff=0 mismatched=0/768 (0%)
+wrote output.ppm and reference.ppm
+PERF: rtu: rays=768, hits=88 (rate=11%), box_tests=9082 (11.8/ray), tri_tests=1608 (2.1/ray), callbacks=0, busy=188596 (util=73%); rtcache: reqs=6141 (8.0/ray), miss=4452 (hit=28%)
+PERF: instrs=37907, cycles=259150, IPC=0.146
+[rtu-stats] rtcache_fill_replacements=2763
+[rtu-stats] peak_rtu_mshr=4 outstanding_entry_ticks=157267 queued_candidate_ticks=0
+[rtu-stats] slots=1 ctx=4 merge=0
+[rtu-stats] traces=192 rays=768 rays_hit=88 rays_miss=680
+[rtu-stats] mem_reads=6141 fetches_merged=0 mshr_full=0
+[rtu-stats] bvh_nodes=2281 bvh_leaves=1608 box_tests=9082 tri_tests=1608
+[rtu-stats] busy_ticks=188596 front_end_ticks=34720 mem_issue_ticks=6141
+[rtu-stats] slot_busy_ticks=190861 ctx_bound_ticks=574198 ctx_active_ticks=416931
+[rtu-stats] cb_ahs=0 cb_chs=0 cb_miss=0 cb_is=0 reform=0
+PASSED!

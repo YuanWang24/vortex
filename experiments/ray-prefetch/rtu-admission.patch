@@ -1,0 +1,1573 @@
+diff --git a/VX_config.toml b/VX_config.toml
+index 6ce997f1cc77ba0ef8b60ee74a7eb586ac3a9fcb..5c7a98c4c6b4ce910e46c5f5ca5c8f0a5b1c753d 100644
+--- a/VX_config.toml
++++ b/VX_config.toml
+@@ -438,6 +438,9 @@ VX_CFG_RTU_BVH_WIDTH       = 4    # CW-BVH4
+ # to always-false.
+ VX_CFG_RTU_TLAS_ENABLE     = false
+ VX_CFG_RTU_STACK_DEPTH     = 16   # short-stack depth per context
++VX_CFG_RTU_TTP_ENABLE      = false
++VX_CFG_RTU_TTP_BUDGET      = 1    # maximum outstanding speculative reads per RTU
++VX_CFG_RTU_TTP_THRESHOLD   = "expr: $VX_CFG_RTU_NUM_CTX"  # fixed-budget mode at physical capacity
+ VX_CFG_RTU_RECIP_DSP_SEED  = 0    # inv_d reciprocal backend: 0=LUT-NR, 1=BRAM seed + DSP Newton-Raphson
+ # Map the geometry-PE F32 FMAs/FDIVs onto the hardened vendor FP IP: on for FPGA
+ # synth, off for ASIC/sim (mirrors VX_CFG_FPU_USE_DSP).
+diff --git a/ci/rtu_admission_sweep.py b/ci/rtu_admission_sweep.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..efff90195bc5a8204123998295689ecfc9eddd9d
+--- /dev/null
++++ b/ci/rtu_admission_sweep.py
+@@ -0,0 +1,115 @@
++#!/usr/bin/env python3
++"""Run matched SimX raycast policies in an existing configured Vortex build."""
++import argparse
++import csv
++import hashlib
++import os
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++from concurrent.futures import ThreadPoolExecutor
++
++
++HARDWARE = {"default": (256, 800), "large-cache": (4096, 800),
++            "slow-dram": (256, 400), "large-cache-slow-dram": (4096, 400)}
++POLICIES = {"off": (0, None), "fixed1": (1, None), "gate1": (1, 1),
++            "gate2": (1, 2), "fixed2": (2, None), "gate2-budget2": (2, 2)}
++SCENES = ["cube", "cone", "cylinder", "sphere"]
++
++
++def measure(case, app, assets, lib, logs, size, rate):
++    profile, scene, stride, policy = case
++    budget, threshold = POLICIES[policy]
++    env = os.environ.copy()
++    env.update(VORTEX_DRIVER="simx", VORTEX_PROFILING="15", VX_RTU_STATS="1",
++               VORTEX_DRAM_MODEL="ramulator", VX_RTU_TTP=str(int(budget > 0)),
++               VX_RTU_TTP_BUDGET=str(budget or 1))
++    env.pop("VX_RTU_TTP_OCC_LIMIT", None)
++    if threshold is not None:
++        env["VX_RTU_TTP_OCC_LIMIT"] = str(threshold)
++    env["LD_LIBRARY_PATH"] = str(lib) + ":" + env.get("LD_LIBRARY_PATH", "")
++    tag = f"{profile}-{scene}-stride{stride}-{policy}"
++    command = [str(app / "rt_raycast"), "-m", str(assets / (scene + ".obj")),
++               "-w", "32", "-h", "24", "--row-stride", str(stride)]
++    with tempfile.TemporaryDirectory(prefix="rtu-sweep-") as tmp:
++        work = Path(tmp)
++        (work / "kernel.vxbin").symlink_to(app / "kernel.vxbin")
++        run = subprocess.run(command, cwd=work, env=env, text=True,
++                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (logs / (tag + ".log")).write_text(run.stdout)
++        if run.returncode or "PASSED!" not in run.stdout:
++            raise RuntimeError(f"{tag} failed; inspect its log")
++        image = hashlib.sha256((work / "output.ppm").read_bytes()).hexdigest()
++    stats = dict(re.findall(r"\b(\w+)=(\d+)", run.stdout))
++    cache = re.search(r"rtcache: reqs=(\d+).*?miss=(\d+)", run.stdout)
++    if not cache:
++        raise ValueError(f"{tag} missing RT cache performance counters")
++    row = dict(hardware=profile, cache_bytes=size, dram_mtps=rate,
++               scene=scene, row_stride=stride, policy=policy, budget=budget,
++               occupancy_limit=threshold if threshold is not None else "",
++               rays=int(stats["rays"]), instructions=int(stats["instrs"]),
++               cycles=int(stats["cycles"]), rtu_busy=int(stats["busy_ticks"]),
++               demand_wait_ctx_cycles=int(stats["ctx_bound_ticks"]) - int(stats["ctx_active_ticks"]),
++               demand_reads=int(stats["mem_reads"]), pf_issued=int(stats.get("ttp_issued", 0)),
++               pf_completed=int(stats.get("ttp_completed", 0)),
++               pressure_deferral_ticks=int(stats.get("ttp_pressure_deferrals", 0)),
++               peak_rtu_mshr=int(stats["peak_rtu_mshr"]), mshr_full=int(stats["mshr_full"]),
++               rtcache_reads=int(cache[1]), rtcache_misses=int(cache[2]),
++               rtcache_fill_replacements=int(stats["rtcache_fill_replacements"]),
++               pf_demand_before_response=int(stats.get("pf_demand_before_response", 0)),
++               pf_demand_after_response=int(stats.get("pf_demand_after_response", 0)),
++               outstanding_entry_ticks=int(stats["outstanding_entry_ticks"]),
++               queued_candidate_ticks=int(stats["queued_candidate_ticks"]),
++               hits=int(stats["rays_hit"]), cpu_mismatched_pixels=int(stats["mismatched"]),
++               cpu_max_rgb_difference=int(stats["maxdiff"]), image_sha256=image)
++    if row["pf_issued"] != row["pf_completed"] or row["rays"] != 768:
++        raise ValueError(f"{tag} incomplete simulation")
++    if row["pf_demand_before_response"] + row["pf_demand_after_response"] > row["pf_issued"]:
++        raise ValueError(f"{tag} inconsistent prefetch accounting")
++    return row
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("build", type=Path, help="configured RV32 build directory")
++    parser.add_argument("out", type=Path)
++    parser.add_argument("--hardware", choices=HARDWARE, nargs="+", default=list(HARDWARE))
++    parser.add_argument("--scenes", choices=SCENES, nargs="+", default=SCENES)
++    parser.add_argument("--jobs", type=int, default=6)
++    args = parser.parse_args()
++    repo = Path(__file__).resolve().parents[1]
++    build = args.build.resolve()
++    out = args.out.resolve()
++    logs = out / "raw"
++    logs.mkdir(parents=True, exist_ok=True)
++    app = build / "tests/raytracing/rt_raycast"
++    lib = build / "sw/runtime"
++    make = ["make", "-s", "-j" + str(args.jobs)]
++    subprocess.run(make + ["-C", str(lib / "stub")], check=True)
++    subprocess.run(make + ["-C", str(build / "sw/kernel")], check=True)
++    image_checks = {}
++    for profile in args.hardware:
++        size, rate = HARDWARE[profile]
++        configs = (f"CONFIGS=-DVX_CFG_EXT_RTU_ENABLE -DVX_CFG_RTU_BVH_WIDTH=4 "
++                   f"-DVX_CFG_RTCACHE_SIZE={size} -DVX_CFG_PLATFORM_MEMORY_DATA_RATE={rate} "
++                   "-DPERF_ENABLE")
++        subprocess.run(make + ["-C", str(app), configs, "runtime-simx", "all"], check=True)
++        cases = [(profile, scene, stride, policy) for scene in args.scenes
++                 for stride in (0, 9) for policy in POLICIES]
++        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
++            rows = list(pool.map(lambda case: measure(case, app,
++                             repo / "tests/regression/raycast/assets", lib, logs, size, rate), cases))
++        for row in rows:
++            old = image_checks.setdefault(row["scene"], row["image_sha256"])
++            if row["image_sha256"] != old:
++                raise ValueError(f"image changed across policies or sample orders: {row}")
++        with (out / (profile + ".csv")).open("w", newline="") as f:
++            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
++            writer.writeheader()
++            writer.writerows(rows)
++        print(f"{profile}: {len(rows)} simulations passed", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/hw/rtl/VX_gpu_pkg.sv b/hw/rtl/VX_gpu_pkg.sv
+index 90258042693e4a30f36bca4a42fceb66cf510b8d..4039fdefce37eb4e52b86ebb6cb054a812518111 100644
+--- a/hw/rtl/VX_gpu_pkg.sv
++++ b/hw/rtl/VX_gpu_pkg.sv
+@@ -2253,8 +2253,12 @@ package VX_gpu_pkg;
+     localparam RTCACHE_ADDR_WIDTH    = (`VX_CFG_MEM_ADDR_WIDTH - `CLOG2(RTCACHE_WORD_SIZE));
+     localparam RTCACHE_LINE_SIZE     = `VX_CFG_L1_LINE_SIZE;
+     localparam RTCACHE_NUM_REQS      = 1;
+-    // The core-side tag carries the RTU context index.
++`ifdef VX_CFG_RTU_TTP_ENABLE
++    // The high bit distinguishes a prefetch slot from a demand context.
++    localparam RTCACHE_TAG_ID_BITS   = `LOG2UP(`VX_CFG_RTU_NUM_CTX) + 1;
++`else
+     localparam RTCACHE_TAG_ID_BITS   = `CLOG2(`VX_CFG_RTU_NUM_CTX);
++`endif
+     localparam RTCACHE_TAG_WIDTH     = (UUID_WIDTH + RTCACHE_TAG_ID_BITS);
+     localparam RTCACHE_BUS_TAG_WIDTH = (RTCACHE_TAG_WIDTH + 1);
+     localparam RTCACHE_MEM_DATA_WIDTH= (RTCACHE_LINE_SIZE * 8);
+diff --git a/hw/rtl/rtu/VX_rtu_core.sv b/hw/rtl/rtu/VX_rtu_core.sv
+index 25f222217887cabf1894e368186631ab57221dde..c0294ea50bdea4cba9df60e80b754e63ba1ecb28 100644
+--- a/hw/rtl/rtu/VX_rtu_core.sv
++++ b/hw/rtl/rtu/VX_rtu_core.sv
+@@ -197,6 +197,10 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
+     wire [`VX_CFG_MEM_ADDR_WIDTH-1:0] m_req_addr;
+     wire [CTX_TAG_W-1:0]              m_req_tag, m_rsp_tag;
+     wire [LINE_BITS-1:0]              m_rsp_data;
++`ifdef VX_CFG_RTU_TTP_ENABLE
++    wire candidate_valid;
++    wire [`VX_CFG_MEM_ADDR_WIDTH-`CLOG2(`VX_CFG_MEM_BLOCK_SIZE)-1:0] candidate_line;
++`endif
+ 
+     `UNUSED_VAR (sch_busy)
+ 
+@@ -240,6 +244,10 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
+         .win_rd_valid     (wr_valid),
+         .win_rd_addr      (wr_addr),
+         .win_rd_data      (wr_data),
++    `ifdef VX_CFG_RTU_TTP_ENABLE
++        .candidate_valid  (candidate_valid),
++        .candidate_line   (candidate_line),
++    `endif
+         .mem_req_valid    (m_req_valid),
+         .mem_req_addr     (m_req_addr),
+         .mem_req_tag      (m_req_tag),
+@@ -259,20 +267,54 @@ module VX_rtu_core import VX_gpu_pkg::*, VX_rtu_pkg::*; #(
+     `STATIC_ASSERT(CTX_TAG_W <= CACHE_TAG_VALUE_W,
+         ("rtu fetch tag (%0d bits) does not fit the rtcache tag field", CTX_TAG_W))
+ 
+-    assign cache_bus_w.req_valid        = m_req_valid;
++    wire [RTU_LINE_ADDRW-1:0] demand_line = m_req_addr[`VX_CFG_MEM_ADDR_WIDTH-1 -: RTU_LINE_ADDRW];
++`ifdef VX_CFG_RTU_TTP_ENABLE
++    `STATIC_ASSERT((CACHE_TAG_VALUE_W >= CTX_TAG_W+1), ("RT cache tag requires a prefetch bit"))
++    `STATIC_ASSERT((`VX_CFG_RTU_TTP_BUDGET > 0 && `VX_CFG_RTU_TTP_BUDGET <= NUM_CTX),
++        ("invalid RT prefetch budget"))
++    `STATIC_ASSERT((`VX_CFG_RTU_TTP_THRESHOLD >= 0 && `VX_CFG_RTU_TTP_THRESHOLD <= NUM_CTX),
++        ("invalid RT prefetch occupancy threshold"))
++    wire [CTX_TAG_W:0] request_tag;
++    wire [CTX_TAG_W:0] response_tag = (CTX_TAG_W+1)'(cache_bus_w.rsp_data.tag.value);
++    VX_rtu_prefetch_issue #(
++        .NUM_CTX   (NUM_CTX),
++        .BUDGET    (`VX_CFG_RTU_TTP_BUDGET),
++        .THRESHOLD (`VX_CFG_RTU_TTP_THRESHOLD),
++        .LINE_W    (RTU_LINE_ADDRW)
++    ) prefetch_issue (
++        .clk             (clk),
++        .reset           (reset),
++        .candidate_valid (candidate_valid),
++        .candidate_line  (candidate_line),
++        .demand_valid    (m_req_valid),
++        .demand_line     (demand_line),
++        .demand_tag      (m_req_tag),
++        .demand_ready    (m_req_ready),
++        .cache_ready     (cache_bus_w.req_ready),
++        .cache_valid     (cache_bus_w.req_valid),
++        .cache_line      (cache_bus_w.req_data.addr),
++        .cache_tag       (request_tag),
++        .response_fire   (cache_bus_w.rsp_valid && cache_bus_w.rsp_ready),
++        .response_tag    (response_tag)
++    );
++    assign cache_bus_w.req_data.tag.value = CACHE_TAG_VALUE_W'(request_tag);
++    assign cache_bus_w.rsp_ready = response_tag[CTX_TAG_W] || m_rsp_ready;
++    assign m_rsp_valid = cache_bus_w.rsp_valid && !response_tag[CTX_TAG_W];
++`else
++    assign cache_bus_w.req_valid = m_req_valid;
++    assign cache_bus_w.req_data.addr = demand_line;
++    assign cache_bus_w.req_data.tag.value = CACHE_TAG_VALUE_W'(m_req_tag);
++    assign m_req_ready = cache_bus_w.req_ready;
++    assign cache_bus_w.rsp_ready = m_rsp_ready;
++    assign m_rsp_valid = cache_bus_w.rsp_valid;
++`endif
+     assign cache_bus_w.req_data.rw      = 1'b0;
+-    assign cache_bus_w.req_data.addr    = m_req_addr[`VX_CFG_MEM_ADDR_WIDTH-1 -: RTU_LINE_ADDRW];
+     assign cache_bus_w.req_data.data    = '0;
+     assign cache_bus_w.req_data.byteen  = {RTU_LINE_SIZE{1'b1}};
+     assign cache_bus_w.req_data.tag.uuid  = '0;
+-    assign cache_bus_w.req_data.tag.value = CACHE_TAG_VALUE_W'(m_req_tag);
+     assign cache_bus_w.req_data.attr    = '0;
+-    assign m_req_ready = cache_bus_w.req_ready;
+-
+-    assign m_rsp_valid = cache_bus_w.rsp_valid;
+     assign m_rsp_data  = cache_bus_w.rsp_data.data;
+     assign m_rsp_tag   = CTX_TAG_W'(cache_bus_w.rsp_data.tag.value);
+-    assign cache_bus_w.rsp_ready = m_rsp_ready;
+     `UNUSED_VAR (cache_bus_w.rsp_data.tag.uuid)
+ 
+     // ── the req channel: RAY beats, and the CONTINUE ──────────────────
+diff --git a/hw/rtl/rtu/VX_rtu_prefetch_issue.sv b/hw/rtl/rtu/VX_rtu_prefetch_issue.sv
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0ebf518b80c2f13d0f44e0e881b7d2b0671b714
+--- /dev/null
++++ b/hw/rtl/rtu/VX_rtu_prefetch_issue.sv
+@@ -0,0 +1,123 @@
++// The cache-port input slice accepts at most one read each cycle. Demand
++// gets the slot whenever it can issue. Only prefetches test THRESHOLD.
++module VX_rtu_prefetch_issue #(
++    parameter NUM_CTX = 4,
++    parameter BUDGET = 1,
++    parameter THRESHOLD = NUM_CTX,
++    parameter LINE_W = 26,
++    parameter CTX_W = (NUM_CTX > 1) ? $clog2(NUM_CTX) : 1
++) (
++    input  wire              clk,
++    input  wire              reset,
++    input  wire              candidate_valid,
++    input  wire [LINE_W-1:0] candidate_line,
++    input  wire              demand_valid,
++    input  wire [LINE_W-1:0] demand_line,
++    input  wire [CTX_W-1:0]  demand_tag,
++    output wire              demand_ready,
++    input  wire              cache_ready,
++    output wire              cache_valid,
++    output wire [LINE_W-1:0] cache_line,
++    output wire [CTX_W:0]    cache_tag,
++    input  wire              response_fire,
++    input  wire [CTX_W:0]    response_tag
++);
++    localparam Q_DEPTH = 16;
++    localparam Q_IDX_W = $clog2(Q_DEPTH);
++    localparam OCC_W = $clog2(NUM_CTX + 1);
++    localparam PF_IDX_W = (BUDGET > 1) ? $clog2(BUDGET) : 1;
++    reg [OCC_W-1:0] occupancy;
++    reg [Q_IDX_W-1:0] head, tail;
++    reg [Q_IDX_W:0] queued;
++    reg [Q_DEPTH-1:0] live;
++    reg [LINE_W-1:0] lines [0:Q_DEPTH-1];
++    reg [NUM_CTX-1:0] demand_active;
++    reg [LINE_W-1:0] demand_lines [0:NUM_CTX-1];
++    reg [BUDGET-1:0] pf_active;
++    reg [LINE_W-1:0] pf_lines [0:BUDGET-1];
++    wire room = occupancy < OCC_W'(NUM_CTX);
++    wire demand_fire = demand_valid && demand_ready;
++    reg duplicate;
++    reg [PF_IDX_W-1:0] free_slot;
++
++    always @(*) begin
++        duplicate = demand_fire && (demand_line == candidate_line);
++        for (int i = 0; i < Q_DEPTH; ++i) begin
++            duplicate |= live[i] && (lines[i] == candidate_line);
++        end
++        for (int i = 0; i < NUM_CTX; ++i) begin
++            duplicate |= demand_active[i] && (demand_lines[i] == candidate_line);
++        end
++        free_slot = '0;
++        for (int i = BUDGET - 1; i >= 0; --i) begin
++            duplicate |= pf_active[i] && (pf_lines[i] == candidate_line);
++            if (!pf_active[i]) begin
++                free_slot = PF_IDX_W'(i);
++            end
++        end
++    end
++
++    wire pf_fire = !demand_valid && cache_ready && room
++                && (32'(occupancy) < THRESHOLD) && !(&pf_active)
++                && (queued != 0) && live[head];
++    wire retire_head = (queued != 0) && (!live[head] || pf_fire
++                    || (demand_fire && lines[head] == demand_line));
++    wire enqueue = candidate_valid && !duplicate
++                && ((queued < (Q_IDX_W+1)'(Q_DEPTH)) || retire_head);
++    assign demand_ready = cache_ready && room;
++    assign cache_valid = (demand_valid && room) || pf_fire;
++    assign cache_line = pf_fire ? lines[head] : demand_line;
++    assign cache_tag = pf_fire ? {1'b1, CTX_W'(free_slot)} : {1'b0, demand_tag};
++
++    always @(posedge clk) begin
++        if (reset) begin
++            occupancy <= '0;
++            queued <= '0;
++            head <= '0;
++            tail <= '0;
++            live <= '0;
++            pf_active <= '0;
++            demand_active <= '0;
++        end else begin
++            case ({demand_fire || pf_fire, response_fire})
++                2'b10: occupancy <= occupancy + 1'b1;
++                2'b01: occupancy <= occupancy - 1'b1;
++                default: ;
++            endcase
++            case ({enqueue, retire_head})
++                2'b10: queued <= queued + 1'b1;
++                2'b01: queued <= queued - 1'b1;
++                default: ;
++            endcase
++            if (response_fire) begin
++                if (response_tag[CTX_W]) begin
++                    pf_active[PF_IDX_W'(response_tag)] <= 1'b0;
++                end else begin
++                    demand_active[response_tag[CTX_W-1:0]] <= 1'b0;
++                end
++            end
++            if (demand_fire) begin
++                demand_active[demand_tag] <= 1'b1;
++                demand_lines[demand_tag] <= demand_line;
++                for (int i = 0; i < Q_DEPTH; ++i) begin
++                    if (live[i] && (lines[i] == demand_line)) begin
++                        live[i] <= 1'b0;
++                    end
++                end
++            end
++            if (pf_fire) begin
++                pf_active[free_slot] <= 1'b1;
++                pf_lines[free_slot] <= lines[head];
++            end
++            if (retire_head) begin
++                head <= head + 1'b1;
++                live[head] <= 1'b0;
++            end
++            if (enqueue) begin
++                lines[tail] <= candidate_line;
++                live[tail] <= 1'b1;
++                tail <= tail + 1'b1;
++            end
++        end
++    end
++endmodule
+diff --git a/hw/rtl/rtu/VX_rtu_prefetch_walk.sv b/hw/rtl/rtu/VX_rtu_prefetch_walk.sv
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe3c55686fc3732c13cd1185b250e37002caa9d5
+--- /dev/null
++++ b/hw/rtl/rtu/VX_rtu_prefetch_walk.sv
+@@ -0,0 +1,68 @@
++// A second read path follows the remaining short-stack entries without
++// stealing a RAM cycle from traversal. A busy scanner can drop a hint.
++module VX_rtu_prefetch_walk #(
++    parameter NUM_CTX = 4,
++    parameter DEPTH = 16,
++    parameter LINE_W = 26,
++    parameter CTX_W = (NUM_CTX > 1) ? $clog2(NUM_CTX) : 1,
++    parameter SP_W = $clog2(DEPTH + 1),
++    parameter IDX_W = (DEPTH > 1) ? $clog2(DEPTH) : 1
++) (
++    input  wire              clk,
++    input  wire              reset,
++    input  wire [CTX_W-1:0]  ctx,
++    input  wire              new_walk,
++    input  wire              push,
++    input  wire              pop,
++    input  wire [SP_W-1:0]   depth_before,
++    input  wire [SP_W-1:0]   floor_depth,
++    input  wire [LINE_W-1:0] pushed_line,
++    output reg               candidate_valid,
++    output reg  [LINE_W-1:0] candidate_line
++);
++    reg [LINE_W-1:0] stack_lines [0:NUM_CTX*(1<<IDX_W)-1];
++    reg [1:0] streak [0:NUM_CTX-1];
++    reg [CTX_W-1:0] scan_ctx;
++    reg [IDX_W-1:0] scan_index;
++    reg [SP_W-1:0] remaining;
++
++    wire [SP_W-1:0] above_floor = depth_before - floor_depth;
++    wire [SP_W-1:0] available = above_floor - 1'b1;
++    wire [4:0] lookahead = (streak[ctx] == 0) ? 5'd1
++                         : (streak[ctx] == 1) ? 5'd2 : 5'd16;
++    wire invalidate = (scan_ctx == ctx) && (new_walk || push || pop);
++    wire can_start = (remaining == 0) || invalidate || (remaining == 1);
++
++    always @(posedge clk) begin
++        if (push) begin
++            stack_lines[{ctx, IDX_W'(depth_before)}] <= pushed_line;
++        end
++        if (reset) begin
++            remaining <= '0;
++            candidate_valid <= 1'b0;
++            for (int i = 0; i < NUM_CTX; ++i) begin
++                streak[i] <= '0;
++            end
++        end else begin
++            candidate_valid <= (remaining != 0) && !invalidate;
++            if (remaining != 0) begin
++                candidate_line <= stack_lines[{scan_ctx, scan_index}];
++                remaining <= invalidate ? '0 : remaining - 1'b1;
++                scan_index <= scan_index - 1'b1;
++            end
++            if (new_walk || push) begin
++                streak[ctx] <= '0;
++            end else if (pop) begin
++                if (streak[ctx] != 2'd3) begin
++                    streak[ctx] <= streak[ctx] + 1'b1;
++                end
++                if (can_start && (above_floor > 1)) begin
++                    scan_ctx <= ctx;
++                    scan_index <= IDX_W'(depth_before - SP_W'(2));
++                    remaining <= (32'(available) < 32'(lookahead))
++                               ? available : SP_W'(lookahead);
++                end
++            end
++        end
++    end
++endmodule
+diff --git a/hw/rtl/rtu/VX_rtu_scheduler.sv b/hw/rtl/rtu/VX_rtu_scheduler.sv
+index 62f0af6453e726efb302eedc405098fdcb612740..7ada89dbb073cdbdd63fad87435ee8aa842d3161 100644
+--- a/hw/rtl/rtu/VX_rtu_scheduler.sv
++++ b/hw/rtl/rtu/VX_rtu_scheduler.sv
+@@ -106,6 +106,10 @@ module VX_rtu_scheduler import VX_gpu_pkg::*, VX_fpu_pkg::*, VX_rtu_pkg::*; #(
+     output wire [(NUM_CTX/NUM_SLOTS)*32-1:0]              win_rd_data,
+ 
+     // ── node/leaf fetch (context-id tagged) ───────────────────────────
++`ifdef VX_CFG_RTU_TTP_ENABLE
++    output wire                              candidate_valid,
++    output wire [`VX_CFG_MEM_ADDR_WIDTH-`CLOG2(`VX_CFG_MEM_BLOCK_SIZE)-1:0] candidate_line,
++`endif
+     output wire                              mem_req_valid,
+     output wire [`VX_CFG_MEM_ADDR_WIDTH-1:0] mem_req_addr,
+     output wire [CTX_TAG_W-1:0]              mem_req_tag,
+@@ -1944,6 +1948,33 @@ module VX_rtu_scheduler import VX_gpu_pkg::*, VX_fpu_pkg::*, VX_rtu_pkg::*; #(
+     assign cs_wr         = x_valid;
+     assign cs_wdata      = word_n;
+     assign stk_wr        = x_valid && stk_wr_r;
++`ifdef VX_CFG_RTU_TTP_ENABLE
++    if (!FLAT) begin : g_ttp
++        wire [SLOT_W-1:0] pop_slot = SLOT_W'(32'(sel_q) / NUM_LANES);
++        wire [ADDRW-1:0] pushed_addr = slot_scene[pop_slot] + ADDRW'(stk_wdata_r[31:0]);
++        `UNUSED_VAR (pushed_addr[RTU_LINE_SEL_BITS-1:0])
++        VX_rtu_prefetch_walk #(
++            .NUM_CTX (NUM_CTX),
++            .DEPTH   (RTU_STACK_DEPTH),
++            .LINE_W  (ADDRW-RTU_LINE_SEL_BITS)
++        ) prefetch_walk (
++            .clk             (clk),
++            .reset           (reset),
++            .ctx             (sel_q),
++            .new_walk        (x_valid && (fresh_q || rewalk_q || sp_clr)),
++            .push            (stk_wr),
++            .pop             (x_valid && sp_dec),
++            .depth_before    (sp_q),
++            .floor_depth     (word_x.in_blas ? word_x.blas_floor : '0),
++            .pushed_line     (pushed_addr[ADDRW-1:RTU_LINE_SEL_BITS]),
++            .candidate_valid (candidate_valid),
++            .candidate_line  (candidate_line)
++        );
++    end else begin : g_flat_ttp
++        assign candidate_valid = 1'b0;
++        assign candidate_line = '0;
++    end
++`endif
+     assign stk_wdata     = stk_wdata_r;
+     assign path_wr       = x_valid && path_wr_r;
+     `RUNTIME_ASSERT(~(x_valid && path_wr_r && (path_wlvl_r == '0) && (word_x.cstate == CS_PUSH)),
+diff --git a/hw/unittest/rtu_core/Makefile b/hw/unittest/rtu_core/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cb1f386f53def63830654e400c14caf05571a4d
+--- /dev/null
++++ b/hw/unittest/rtu_core/Makefile
+@@ -0,0 +1,26 @@
++ROOT_DIR := $(realpath ../../..)
++include $(ROOT_DIR)/config.mk
++
++RTL := $(VORTEX_HOME)/hw/rtl
++TB := $(VORTEX_HOME)/hw/unittest/rtu_core
++VERILATOR ?= $(VERILATOR_PATH)/bin/verilator
++JOBS ?= 4
++VERILATOR_OPTS ?=
++TTP_FLAGS ?= -DVX_CFG_RTU_TTP_ENABLE -DVX_CFG_RTU_TTP_THRESHOLD=2
++INCLUDES := -I$(ROOT_DIR)/hw -I$(RTL) -I$(RTL)/libs -I$(RTL)/interfaces -I$(RTL)/fpu \
++            -I$(RTL)/rtu -I$(RTL)/mem -I$(RTL)/core -I$(RTL)/cache -I$(VORTEX_HOME)/hw/dpi
++PKGS := $(RTL)/VX_gpu_pkg.sv $(RTL)/fpu/VX_fpu_pkg.sv $(RTL)/rtu/VX_rtu_pkg.sv
++
++.PHONY: check-ttp check-control check-core
++check-ttp: check-control check-core
++
++check-control:
++	$(VERILATOR) --binary --timing --top-module ttp_tb --Mdir control_obj -j $(JOBS) \
++	    $(RTL)/rtu/VX_rtu_prefetch_walk.sv $(RTL)/rtu/VX_rtu_prefetch_issue.sv $(TB)/ttp_tb.sv
++	./control_obj/Vttp_tb
++
++check-core:
++	$(VERILATOR) --binary --timing $(VERILATOR_OPTS) -Wno-fatal --top-module ttp_core_tb --Mdir core_obj \
++	    --output-split 3000 -j $(JOBS) -DVX_CFG_XLEN=$(XLEN) -DVX_CFG_EXT_RTU_ENABLE \
++	    $(TTP_FLAGS) $(INCLUDES) $(PKGS) $(TB)/ttp_core_tb.sv
++	./core_obj/Vttp_core_tb
+diff --git a/hw/unittest/rtu_core/ttp_core_tb.sv b/hw/unittest/rtu_core/ttp_core_tb.sv
+new file mode 100644
+index 0000000000000000000000000000000000000000..4015fa1a5f4b63a679b4c37d450cd974edfa25bc
+--- /dev/null
++++ b/hw/unittest/rtu_core/ttp_core_tb.sv
+@@ -0,0 +1,135 @@
++`include "VX_define.vh"
++
++// Exercise real stack pushes/pops, memory traffic and architectural hit
++// writeback in the full RT unit. The responder returns scene bytes at a fixed
++// latency; this fixture checks correctness, not cache performance.
++module ttp_core_tb;
++    import VX_gpu_pkg::*;
++    import VX_rtu_pkg::*;
++    localparam LANES = `VX_CFG_NUM_THREADS;
++    localparam LATENCY = 8;
++    localparam LINE_BITS = RTCACHE_WORD_SIZE * 8;
++    reg clk = 0, reset = 1;
++    always #1 clk = !clk;
++    VX_rtu_bus_if #(.NUM_LANES(LANES), .TAG_WIDTH(RTU_REQ_ARB1_TAG_WIDTH)) ray ();
++    VX_mem_bus_if #(.DATA_SIZE(RTCACHE_WORD_SIZE), .TAG_WIDTH(RTCACHE_TAG_WIDTH)) mem ();
++    VX_rtu_core #(
++        .NUM_LANES(LANES), .TAG_WIDTH(RTU_REQ_ARB1_TAG_WIDTH),
++        .CACHE_DATA_SIZE(RTCACHE_WORD_SIZE), .CACHE_TAG_WIDTH(RTCACHE_TAG_WIDTH)
++    ) core (.clk(clk), .reset(reset), .rtu_bus_if(ray), .cache_bus_if(mem));
++
++    reg [LINE_BITS-1:0] scene [0:5];
++    reg [LATENCY-1:0] valid_pipe;
++    reg [RTCACHE_TAG_WIDTH-1:0] tags [0:LATENCY-1];
++    reg [LINE_BITS-1:0] data [0:LATENCY-1];
++    integer ticks = 0, demands = 0, prefetches = 0;
++    reg [31:0] hit_t = 0, geom = '1;
++    assign mem.req_ready = (ticks % 5 != 0);
++    assign mem.rsp_valid = valid_pipe[LATENCY-1];
++    assign mem.rsp_data.tag = tags[LATENCY-1];
++    assign mem.rsp_data.data = data[LATENCY-1];
++    always @(posedge clk) begin
++        ticks <= ticks + 1;
++        if (reset) begin
++            valid_pipe <= '0;
++        end else begin
++            valid_pipe <= {valid_pipe[LATENCY-2:0], mem.req_valid && mem.req_ready};
++            for (int i = 1; i < LATENCY; ++i) begin
++                tags[i] <= tags[i-1];
++                data[i] <= data[i-1];
++            end
++            if (mem.req_valid && mem.req_ready) begin
++                if (mem.req_data.rw || (32'(mem.req_data.addr) >= 6)) begin
++                    $fatal(1,"read outside fixture, addr=%h",mem.req_data.addr);
++                end
++                tags[0] <= mem.req_data.tag;
++                data[0] <= scene[mem.req_data.addr[2:0]];
++            `ifdef VX_CFG_RTU_TTP_ENABLE
++                if (mem.req_data.tag.value[RTCACHE_TAG_ID_BITS-1]) begin
++                    prefetches <= prefetches + 1;
++                end else begin
++                    demands <= demands + 1;
++                end
++            `else
++                demands <= demands + 1;
++            `endif
++            end
++            if (mem.rsp_valid && !mem.rsp_ready) begin
++                $fatal(1,"test responder requires a consumed response");
++            end
++            if (ray.win_valid && ray.win_data.mask[0]) begin
++                case (ray.win_data.slot)
++                    RTU_SLOT_BITS'(`VX_RT_HIT_T): hit_t <= ray.win_data.data[0];
++                    RTU_SLOT_BITS'(`VX_RT_HIT_GEOMETRY_INDEX): geom <= ray.win_data.data[0] & `VX_RT_HIT_GEOMETRY_MASK;
++                    RTU_SLOT_BITS'(RTU_STATUS_SLOT): begin
++                        if (ray.win_data.data[0] != `VX_RT_STS_DONE_HIT
++                            || hit_t != 32'h3f800000 || geom != 0) begin
++                            $fatal(1,"wrong closest hit: status=%h t=%h geom=%d",ray.win_data.data[0],hit_t,geom);
++                        end
++                    `ifdef VX_CFG_RTU_TTP_ENABLE
++                        if ((`VX_CFG_RTU_TTP_THRESHOLD > 0) && prefetches == 0) begin
++                            $fatal(1,"no speculative reads observed");
++                        end
++                    `endif
++                        $display("PASS full RT core: closest geometry=0, t=1.0, demand reads=%0d, prefetch reads=%0d",demands,prefetches);
++                        $finish;
++                    end
++                    default: ;
++                endcase
++            end
++        end
++        if (ticks > 10000) begin
++            $fatal(1,"ray timed out: demands=%0d prefetches=%0d",demands,prefetches);
++        end
++    end
++
++    initial begin
++        for (int i = 0; i < 6; ++i) begin
++            scene[i] = '0;
++        end
++        scene[0][0+:32] = 64;
++        scene[1][0+:32] = 4 << 8;
++        for (int i = 0; i < 4; ++i) begin
++            // All four boxes cover the ray, and all four triangles intersect.
++            // The triangles share their XY coordinates. Leaf zero is closest.
++            scene[1][(20+4*i)*8+:32] = 32'h80000000 | ((2+i)*64);
++            for (int axis = 0; axis < 3; ++axis) begin
++                scene[1][(48+3*i+axis)*8+:8] = 8'd8;
++            end
++            scene[i+2][0+:32] = 32'h101;
++            scene[i+2][32+:32] = 32'(i);
++            scene[i+2][64+:32] = 1;
++            scene[i+2][(16+12)*8+:32] = 32'h41000000;
++            scene[i+2][(16+24+4)*8+:32] = 32'h41000000;
++            for (int v = 0; v < 3; ++v) begin
++                case (i)
++                    0: scene[i+2][(16+12*v+8)*8+:32] = 32'h3f800000;
++                    1: scene[i+2][(16+12*v+8)*8+:32] = 32'h40000000;
++                    2: scene[i+2][(16+12*v+8)*8+:32] = 32'h40400000;
++                    3: scene[i+2][(16+12*v+8)*8+:32] = 32'h40800000;
++                endcase
++            end
++            scene[i+2][52*8+:32] = 1;
++        end
++        ray.arm_valid = 0; ray.req_valid = 0; ray.win_ready = 1;
++        ray.arm_data = '0; ray.req_data = '0;
++        repeat (4) @(negedge clk);
++        reset = 0;
++        ray.arm_data.mask = 1; ray.arm_data.cull_mask = 16'hff;
++        ray.arm_valid = 1;
++        @(negedge clk);
++        ray.arm_valid = 0;
++        ray.req_valid = 1; ray.req_data.kind = RTU_REQ_RAY;
++        for (int i = 0; i < RTU_RAY_BEATS; ++i) begin
++            case (i)
++                0,1: ray.req_data.data[0] = 32'h3f800000; // origin (1,1,0)
++                3,4: ray.req_data.data[0] = 32'h3d800000; // direction (1/16,1/16,1)
++                5: ray.req_data.data[0] = 32'h3f800000;
++                7: ray.req_data.data[0] = 32'h42c80000; // tmax=100
++                default: ray.req_data.data[0] = '0;
++            endcase
++            @(negedge clk);
++        end
++        ray.req_valid = 0;
++    end
++endmodule
+diff --git a/hw/unittest/rtu_core/ttp_tb.sv b/hw/unittest/rtu_core/ttp_tb.sv
+new file mode 100644
+index 0000000000000000000000000000000000000000..08e546ecea5d51e6e8796286e1eb9da42cb3382c
+--- /dev/null
++++ b/hw/unittest/rtu_core/ttp_tb.sv
+@@ -0,0 +1,98 @@
++// Standalone behavioral test of the stack scanner and cache-port admission.
++module ttp_tb;
++    reg clk = 0, reset = 1;
++    task tick;
++        #4; clk = 1; #1; clk = 0; #1;
++    endtask
++
++    reg [1:0] ctx = 0;
++    reg new_walk = 0, push = 0, pop = 0;
++    reg [4:0] depth_before = 0, floor_depth = 0;
++    reg [7:0] pushed_line = 0;
++    wire walk_valid;
++    wire [7:0] walk_line;
++    VX_rtu_prefetch_walk #(.LINE_W(8)) walk (
++        .clk(clk), .reset(reset), .ctx(ctx), .new_walk(new_walk), .push(push),
++        .pop(pop), .depth_before(depth_before), .floor_depth(floor_depth),
++        .pushed_line(pushed_line), .candidate_valid(walk_valid), .candidate_line(walk_line)
++    );
++
++    reg candidate_valid = 0, demand_valid = 0, cache_ready = 0, response_fire = 0;
++    reg [7:0] candidate_line = 0, demand_line = 0;
++    reg [1:0] demand_tag = 0;
++    reg [2:0] response_tag = 0;
++    wire demand_ready, cache_valid;
++    wire [7:0] cache_line;
++    wire [2:0] cache_tag;
++    VX_rtu_prefetch_issue #(.LINE_W(8), .BUDGET(2), .THRESHOLD(3)) issue (.*);
++
++    task check(input logic condition, input string failure);
++        if (condition !== 1'b1) begin
++            $fatal(1, "%s", failure);
++        end
++    endtask
++    task add_line(input logic [7:0] line);
++        candidate_line = line; candidate_valid = 1; tick; candidate_valid = 0;
++    endtask
++    task check_issue(input logic [2:0] tag_id, input logic [7:0] line);
++        #1;
++        check(cache_valid && cache_tag == tag_id && cache_line == line, "wrong issued request");
++    endtask
++    task take_pop(input logic [4:0] sp, input int count);
++        pop = 1; depth_before = sp; tick; pop = 0;
++        for (int i = 0; i < count; ++i) begin
++            tick;
++            check(walk_valid && walk_line == 8'(32'(sp) - 2 - i + 100), "wrong stack candidate");
++        end
++        tick;
++        check(!walk_valid, "unexpected extra candidate");
++    endtask
++    initial begin
++        tick; reset = 0;
++        // The first two pops see one and two entries; the third scans up to
++        // sixteen and stops at the BLAS floor, excluding the current demand.
++        for (int i = 0; i < 16; ++i) begin
++            push = 1; depth_before = 5'(i); pushed_line = 8'(100+i); tick;
++        end
++        push = 0; floor_depth = 2;
++        take_pop(16, 1); take_pop(15, 2); take_pop(14, 11);
++        // Each context tracks its own streak. A push clears prior pop history.
++        ctx = 1; floor_depth = 0; take_pop(1, 0);
++        ctx = 0; push = 1; depth_before = 13; pushed_line = 113; tick; push = 0;
++        take_pop(14, 1);
++        new_walk = 1; tick; new_walk = 0;
++        floor_depth = 4; take_pop(5, 0);
++
++        // Backpressure retains hints. Demand has priority and cancels any
++        // queued copy. A duplicate candidate consumes one FIFO position.
++        add_line(40); add_line(40); add_line(41); add_line(42);
++        cache_ready = 1; demand_valid = 1; demand_tag = 0; demand_line = 41;
++        check_issue(0,41); tick;
++        demand_tag = 1; demand_line = 80;
++        check_issue(1,80); tick;
++        demand_tag = 2; demand_line = 81;
++        check_issue(2,81); tick; demand_valid = 0;
++        #1; check(!cache_valid, "gate failed at exact threshold");
++        demand_valid = 1; demand_tag = 3; demand_line = 82;
++        check_issue(3,82); tick;
++        #1; check(!demand_ready && !cache_valid, "physical outstanding limit exceeded");
++        demand_valid = 0;
++        response_fire = 1; response_tag = 0; tick;
++        #1; check(!cache_valid, "gate opened at equality after response");
++        response_tag = 1; tick; response_fire = 0;
++        check_issue(4,40); tick;
++        response_fire = 1; response_tag = 2; tick; response_fire = 0;
++        check_issue(5,42); tick;
++        response_fire = 1; response_tag = 3; tick; response_fire = 0;
++        add_line(42); add_line(43); #1;
++        check(!cache_valid, "prefetch exceeded budget or reissued in flight");
++        response_fire = 1; response_tag = 5; tick; response_fire = 0;
++        check_issue(5,43); tick;
++        // Flush outstanding reads in a different order than issue.
++        response_fire = 1; response_tag = 4; tick;
++        response_tag = 5; tick; response_fire = 0;
++        #1; check(!cache_valid, "unexpected duplicate prefetch");
++        $display("PASS: stack lookahead, BLAS floor, per-context reset, demand priority, threshold, retry, budget, duplicate suppression, tagged returns");
++        $finish;
++    end
++endmodule
+diff --git a/miscs/rtu_admission/bench.cpp b/miscs/rtu_admission/bench.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..912b21d064bb69aad47a90a06d1e89baa538f686
+--- /dev/null
++++ b/miscs/rtu_admission/bench.cpp
+@@ -0,0 +1,267 @@
++#include "rtu_core.h"
++#include "cache.h"
++#include <raytrace.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <deque>
++#include <iostream>
++#include <numeric>
++#include <random>
++#include <stdexcept>
++
++using namespace vortex;
++using namespace vortex::raytrace;
++
++namespace {
++constexpr uint32_t kRays = 256;
++constexpr uint64_t kSceneAddress = 0x10000000;
++constexpr uint64_t kResponseLatency = 80;
++
++std::vector<host_tri_t> triangles(bool layered) {
++  std::vector<host_tri_t> result;
++  for (int z = 0; z < (layered ? 6 : 1); ++z) {
++    for (int y = 0; y < 4; ++y) {
++      for (int x = 0; x < 4; ++x) {
++        host_tri_t tri{};
++        const float extent = layered ? 1.45f : 0.94f;
++        const float left = x + (z % 2 ? -0.23f : -0.06f);
++        const float top = y + (z % 3 ? -0.19f : -0.07f);
++        tri.v0[0] = left;          tri.v0[1] = top;
++        tri.v1[0] = left + extent; tri.v1[1] = top;
++        tri.v2[0] = left;          tri.v2[1] = top + extent;
++        if (z % 2) {
++          tri.v0[0] += extent;
++          tri.v0[1] += extent;
++        }
++        tri.v0[2] = tri.v1[2] = tri.v2[2] = 2.f + z + (4 * y + x) * 0.009f;
++        tri.flags = RTU_BVH_FLAG_OPAQUE;
++        result.push_back(tri);
++      }
++    }
++  }
++  return result;
++}
++
++struct Ray {
++  float x, y, dx, dy;
++  float hit_t = 100.f;
++  int prim = -1;
++};
++
++Ray reference_ray(uint32_t pixel, const std::vector<host_tri_t>& tris, bool mix_directions) {
++  float x = (pixel % 16 + 0.371f) / 4.f;
++  float y = (pixel / 16 + 0.529f) / 4.f;
++  Ray ray{x, y, 0.011f * (x - 2.f), 0.013f * (y - 2.f)};
++  if (mix_directions) {
++    // Each pixel has a repeatable pair of independent-looking slopes. Adjacent
++    // lanes can point into different octants even with contiguous origins.
++    std::mt19937 generator(254u + pixel);
++    auto slope = [&]() {
++      const float unit = float(generator() >> 8) / 16777216.f;
++      return (2.f * unit - 1.f) * 0.7f;
++    };
++    ray.dx = slope();
++    ray.dy = slope();
++  }
++  for (size_t i = 0; i < tris.size(); ++i) {
++    const auto& t = tris[i];
++    float z = t.v0[2];
++    if (z >= ray.hit_t) continue;
++    float px = x + z * ray.dx - t.v0[0];
++    float py = y + z * ray.dy - t.v0[1];
++    float ax = t.v1[0] - t.v0[0], ay = t.v1[1] - t.v0[1];
++    float bx = t.v2[0] - t.v0[0], by = t.v2[1] - t.v0[1];
++    float det = ax * by - ay * bx;
++    float u = (px * by - py * bx) / det, v = (ax * py - ay * px) / det;
++    if (u >= 0.f && v >= 0.f && u + v <= 1.f) {
++      ray.prim = int(i);
++      ray.hit_t = z;
++    }
++  }
++  return ray;
++}
++
++Cache::Config cache_config(uint32_t bytes) {
++  const uint8_t line_bits = log2ceil(VX_CFG_MEM_BLOCK_SIZE);
++  Cache::Config cfg{false, bytes, line_bits, line_bits, 2, VX_CFG_RTCACHE_NUM_WAYS,
++                    log2ceil(VX_CFG_RTCACHE_NUM_BANKS), VX_CFG_XLEN, 1, 1,
++                    false, false, VX_CFG_RTCACHE_MSHR_SIZE, 2, VX_CFG_L2_REPL_POLICY, false};
++  cfg.mem_rsp_queue = VX_CFG_RTCACHE_MRSQ_SIZE != 0;
++  cfg.mem_rsp_slice = true;
++  return cfg;
++}
++
++struct Return {
++  uint64_t ready;
++  MemRsp response;
++};
++
++struct Observation {
++  uint64_t line = 0;
++  uint64_t request = 0;
++  uint64_t response = 0;
++  std::shared_ptr<mem_block_t> payload;
++  bool speculative = false;
++};
++
++void report_timeliness(const std::vector<Observation>& reads) {
++  std::unordered_map<uint64_t, const Observation*> latest;
++  unsigned prefetches = 0, late = 0, timely_reused = 0, refetched = 0;
++  for (const auto& read : reads) {
++    if (read.speculative) {
++      ++prefetches;
++      latest[read.line] = &read;
++    } else if (auto seen = latest.find(read.line); seen != latest.end()) {
++      const auto& pf = *seen->second;
++      if (!pf.response || read.request <= pf.response)
++        ++late;
++      else if (read.payload && read.payload == pf.payload)
++        ++timely_reused;
++      else
++        ++refetched;
++      latest.erase(seen);
++    }
++  }
++  std::cout << " obs_prefetches=" << prefetches << " timely_reused=" << timely_reused
++            << " late=" << late << " different_fill=" << refetched
++            << " no_demand_before_next_prefetch_or_end=" << prefetches - late - timely_reused - refetched;
++}
++}
++
++int main(int argc, char** argv) {
++  if (argc != 5) throw std::runtime_error("usage: bench tiles|layers raster|shuffled|mixed-directions CACHE_BYTES LINE_INTERVAL");
++  const std::string scene_name = argv[1], order = argv[2];
++  if ((scene_name != "tiles" && scene_name != "layers")
++      || (order != "raster" && order != "shuffled" && order != "mixed-directions"))
++    throw std::runtime_error("invalid workload");
++  const uint32_t bytes = std::stoul(argv[3]), interval = std::stoul(argv[4]);
++  if (bytes < VX_CFG_RTCACHE_NUM_WAYS * VX_CFG_MEM_BLOCK_SIZE || (bytes & (bytes - 1)) || !interval)
++    throw std::runtime_error("invalid memory configuration");
++  const auto tris = triangles(scene_name == "layers");
++  std::vector<uint8_t> scene;
++  uint64_t root;
++  if (!build_bvh_scene<4>({tris.data(), uint32_t(tris.size()), 0}, scene, root))
++    throw std::runtime_error("BVH construction failed");
++  scene.resize((scene.size() + VX_CFG_MEM_BLOCK_SIZE - 1) / VX_CFG_MEM_BLOCK_SIZE * VX_CFG_MEM_BLOCK_SIZE);
++  std::vector<uint32_t> pixels(kRays);
++  std::iota(pixels.begin(), pixels.end(), 0);
++  if (order == "shuffled") {
++    uint32_t seed = 254;
++    for (uint32_t n = kRays; n > 1; --n) {
++      seed = 1664525u * seed + 1013904223u;
++      std::swap(pixels[n-1], pixels[uint64_t(seed) * n >> 32]);
++    }
++  }
++  std::vector<Ray> rays;
++  for (auto px : pixels) rays.push_back(reference_ray(px, tris, order == "mixed-directions"));
++  auto& platform = SimPlatform::instance();
++  platform.initialize();
++  auto rtu = RtuCore::Create("rtu", nullptr);
++  auto cache = Cache::Create("rtcache", cache_config(bytes));
++  rtu->dcache_req_out[0].bind(&cache->core_req_in[0]);
++  cache->core_rsp_out[0].bind(&rtu->dcache_rsp_in[0]);
++  std::vector<Observation> reads;
++  auto record = [&](size_t tag) -> Observation& {
++    if (tag >= reads.size()) reads.resize(tag + 1);
++    return reads[tag];
++  };
++  cache->core_req_in[0].tx_callback([&](const MemReq& req, uint64_t cycle) {
++    auto& entry = record(req.tag);
++    entry.request = cycle;
++    entry.line = req.addr;
++  });
++  rtu->dcache_rsp_in[0].tx_callback([&](const MemRsp& rsp, uint64_t cycle) {
++    auto& entry = record(rsp.tag);
++    entry.response = cycle;
++    entry.payload = rsp.data;
++  });
++  platform.reset();
++  uint32_t submitted = 0, checked = 0;
++  std::array<bool, kRays> seen{};
++  uint64_t next_line = 0, line_reads = 0;
++  std::deque<Return> pending;
++  while (checked < kRays) {
++    const uint64_t now = platform.cycles();
++    if (now > 5000000) throw std::runtime_error("RTU timeout");
++    if (submitted < kRays && !rtu->rtu_req_in[0].full()) {
++      int slot = rtu->allocate_slot(0);
++      if (slot >= 0) {
++        RtuReq req;
++        req.slot_idx = uint32_t(slot);
++        req.tag = submitted;
++        for (unsigned t = 0; t < VX_CFG_NUM_THREADS; ++t) {
++          const auto& ray = rays.at(submitted + t);
++          req.tmask_bits |= 1ull << t;
++          req.scene_root[t] = kSceneAddress;
++          req.origin_x[t] = ray.x; req.origin_y[t] = ray.y;
++          req.dir_x[t] = ray.dx; req.dir_y[t] = ray.dy; req.dir_z[t] = 1.f;
++          req.tmin[t] = 0.001f; req.tmax[t] = 100.f; req.cull_mask[t] = 0xff;
++        }
++        rtu->rtu_req_in[0].send(req);
++        submitted += VX_CFG_NUM_THREADS;
++      }
++    }
++    auto& miss = cache->mem_req_out[0];
++    if (now >= next_line && !miss.empty()) {
++      auto req = miss.peek();
++      if (req.op != MemOp::LD || req.addr < kSceneAddress || req.addr - kSceneAddress + VX_CFG_MEM_BLOCK_SIZE > scene.size())
++        throw std::runtime_error("invalid backing-memory request");
++      auto data = std::make_shared<mem_block_t>();
++      std::memcpy(data->data(), &scene.at(req.addr - kSceneAddress), data->size());
++      pending.push_back({now + kResponseLatency, MemRsp(req.tag, req.hart_id, req.uuid, data)});
++      miss.pop();
++      ++line_reads;
++      next_line = now + interval;
++    }
++    auto& fill = cache->mem_rsp_in[0];
++    if (!pending.empty() && now >= pending.front().ready && !fill.full()) {
++      fill.send(pending.front().response);
++      pending.pop_front();
++    }
++    auto& done = rtu->rtu_rsp_out[0];
++    if (!done.empty()) {
++      auto rsp = done.peek();
++      if (rsp.kind != RtuRspKind::TERMINAL) throw std::runtime_error("unexpected callback");
++      for (unsigned t = 0; t < VX_CFG_NUM_THREADS; ++t) {
++        const auto pixel = pixels.at(rsp.tag + t);
++        if (seen.at(pixel)) throw std::runtime_error("duplicate terminal response");
++        seen[pixel] = true;
++        const auto& expected = rays.at(rsp.tag + t);
++        bool hit = expected.prim >= 0;
++        if (rsp.status[t] != (hit ? VX_RT_STS_DONE_HIT : VX_RT_STS_DONE_MISS)
++            || !std::isfinite(rsp.hit_t[t]) || std::abs(rsp.hit_t[t] - expected.hit_t) > 1.e-4f
++            || (hit && rsp.hit_primitive_id[t] != uint32_t(expected.prim)))
++          throw std::runtime_error("intersection mismatch for pixel " + std::to_string(pixels.at(rsp.tag + t))
++              + ", expected prim/t " + std::to_string(expected.prim) + "/" + std::to_string(expected.hit_t)
++              + ", received status/prim/t " + std::to_string(rsp.status[t]) + "/"
++              + std::to_string(rsp.hit_primitive_id[t]) + "/" + std::to_string(rsp.hit_t[t]));
++        ++checked;
++      }
++      rtu->free_slot(rsp.slot_idx);
++      done.pop();
++    }
++    if (checked < kRays) {
++      const auto& stats = rtu->perf_stats();
++      uint64_t issued = stats.mem_issue_ticks, demanded = stats.mem_reads;
++      platform.tick();
++      // One RT port issues sequential tags. A tick that issues without a demand
++      // is a prefetch, so the observer does not add fields to simulated packets.
++      if (stats.mem_issue_ticks != issued)
++        record(issued).speculative = stats.mem_reads == demanded;
++    }
++  }
++  const auto& p = rtu->perf_stats();
++  const auto c = cache->perf_stats();
++  std::cout << "cycles=" << platform.cycles() << " checked=" << checked
++            << " hits=" << p.rays_hit << " misses=" << p.rays_miss
++            << " wait_ticks=" << p.ctx_bound_ticks - p.ctx_active_ticks
++            << " cache_reads=" << c.reads << " cache_read_misses=" << c.read_misses
++            << " line_fills_requested=" << line_reads << " replacements=" << c.fill_replacements
++            << " cache_mshr_stalls=" << c.mshr_stalls;
++  report_timeliness(reads);
++  std::cout << '\n';
++  platform.finalize();
++}
+diff --git a/miscs/rtu_admission/build.sh b/miscs/rtu_admission/build.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..7469923d715f56578730a7f218e52bc36b31b5be
+--- /dev/null
++++ b/miscs/rtu_admission/build.sh
+@@ -0,0 +1,29 @@
++#!/usr/bin/env bash
++set -euo pipefail
++here=$(cd "$(dirname "$0")" && pwd)
++root=$(cd "$here/../.." && pwd)
++build=${1:?"usage: bash build.sh BUILD_DIR"}
++mkdir -p "$build"
++export XLEN=32
++python3 "$root/ci/gen_config.py" --config "$root/VX_config.toml" --format cpp --output "$build/VX_config.h"
++python3 "$root/ci/gen_config.py" --config "$root/VX_types.toml" --format cpp --resolved --output "$build/VX_types.h"
++sx="$root/sim/simx"
++incs=("$build" "$root/sim/common" "$root/sw/common" "$root/sw/runtime/include" "$root/third_party" "$sx" "$sx/mem" "$sx/amo" "$sx/rtu")
++flags=(-std=c++17 -O2 -DNDEBUG -pthread -DVX_CFG_XLEN=32 -DVX_CFG_XLEN_32 -DVX_CFG_EXT_RTU_ENABLE -DVX_CFG_NUM_THREADS=4 -DVX_CFG_RTU_NUM_CTX=8 -DVX_CFG_RTU_NUM_SLOTS=2)
++for dir in "${incs[@]}"; do flags+=("-I$dir"); done
++sources=("$here/bench.cpp" "$sx/mem/cache.cpp" "$sx/amo/amo_unit.cpp" "$root/sw/common/util.cpp" "$root/sim/common/mem.cpp")
++for unit in core walker memory classifier isect raylog; do sources+=("$sx/rtu/rtu_$unit.cpp"); done
++objects=()
++jobs=()
++for src in "${sources[@]}"; do
++  obj="$build/$(basename "${src%.cpp}").o"
++  objects+=("$obj")
++  "${CXX:-g++}" "${flags[@]}" -c "$src" -o "$obj" &
++  jobs+=("$!")
++  if (( ${#jobs[@]} == 4 )); then
++    for pid in "${jobs[@]}"; do wait "$pid"; done
++    jobs=()
++  fi
++done
++for pid in "${jobs[@]}"; do wait "$pid"; done
++"${CXX:-g++}" -pthread "${objects[@]}" -o "$build/rtu_admission"
+diff --git a/miscs/rtu_admission/plot_results.py b/miscs/rtu_admission/plot_results.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..48f475d80a4de6841aa8309b1b664aded1fb194f
+--- /dev/null
++++ b/miscs/rtu_admission/plot_results.py
+@@ -0,0 +1,65 @@
++"""Draw the matched full-application results for B=1 and T=1."""
++import argparse
++import csv
++from pathlib import Path
++
++import matplotlib.pyplot as plt
++from matplotlib.colors import LinearSegmentedColormap, Normalize
++import numpy as np
++
++
++def make_figure(folder, output):
++    profiles = ["default", "slow-dram", "large-cache", "large-cache-slow-dram"]
++    keys = [(name, stride) for name in ("cube", "cone", "cylinder", "sphere")
++            for stride in ("0", "9")]
++    values = {key: np.zeros((len(keys), len(profiles))) for key in ("cycles", "pf_issued")}
++    for col, profile in enumerate(profiles):
++        with (folder / f"{profile}.csv").open() as f:
++            rows = {(r["scene"], r["row_stride"], r["policy"]): r for r in csv.DictReader(f)}
++        for row, (scene, stride) in enumerate(keys):
++            base, gate = [rows[scene, stride, p] for p in ("fixed1", "gate1")]
++            for metric, cells in values.items():
++                cells[row, col] = 100 * (int(gate[metric]) / int(base[metric]) - 1)
++
++    fig, axes = plt.subplots(1, 2, figsize=(11.5, 6.7))
++    fig.subplots_adjust(left=.16, right=.98, bottom=.14, top=.78, wspace=.09)
++    fig.text(.038, .94, "How much does the occupancy gate change?", fontsize=21, weight="bold")
++    fig.text(.039, .885, "Both allow one outstanding prefetch. The gate issues only when the RT request table is empty.",
++             fontsize=12, color="#374859")
++    colors = [
++        LinearSegmentedColormap.from_list("cycles", ["#46989a", "#f8fafb", "#db895f"]),
++        LinearSegmentedColormap.from_list("requests", ["#458dba", "#f8fafb"]),
++    ]
++    for i, (metric, cells) in enumerate(values.items()):
++        ax = axes[i]
++        norm = Normalize(-1, 1) if metric == "cycles" else Normalize(-25, 0)
++        ax.imshow(cells, cmap=colors[i], norm=norm, aspect="auto")
++        ax.set_title(("Change in kernel cycles", "Change in issued prefetches")[i],
++                     fontsize=14, fontweight="bold", loc="left", pad=11)
++        ax.set_xticks(range(4), ["256 B\n800 MT/s", "256 B\n400 MT/s",
++                                 "4 KiB\n800 MT/s", "4 KiB\n400 MT/s"], fontsize=9)
++        ax.set_yticks(range(8), [s.capitalize() + ("   raster" if k == "0" else "   dispersed")
++                                 for s, k in keys] if i == 0 else [""] * 8, fontsize=10)
++        for row in range(8):
++            for col in range(4):
++                v = cells[row, col]
++                label = "0" if v == 0 else (f"{v:+.3f}%" if i == 0 else f"{v:+.1f}%")
++                ax.text(col, row, label, ha="center", va="center", fontsize=9.3, color="#102536")
++        ax.set_xticks(np.arange(-.5, 4, 1), minor=True)
++        ax.set_yticks(np.arange(-.5, 8, 1), minor=True)
++        ax.grid(which="minor", color="white", linewidth=1.4)
++        ax.tick_params(which="both", length=0)
++        for spine in ax.spines.values():
++            spine.set_visible(False)
++    fig.text(.038, .038, "Negative values mean fewer cycles or requests. Each cell compares the same 768 primary rays.",
++             fontsize=10, color="#374859")
++    fig.savefig(output, dpi=180, facecolor="white")
++    plt.close(fig)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("results", type=Path)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    make_figure(args.results, args.output)
+diff --git a/miscs/rtu_admission/sweep.py b/miscs/rtu_admission/sweep.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b322deb2ca25e062ef3e5127ff98616f8483146b
+--- /dev/null
++++ b/miscs/rtu_admission/sweep.py
+@@ -0,0 +1,55 @@
++"""Run matched RTU + RT-cache measurements and retain the counters for each run."""
++import argparse
++import csv
++import itertools
++import os
++from pathlib import Path
++import re
++import subprocess
++
++
++def run(executable, output):
++    settings = itertools.product(
++        ("tiles", "layers"), ("raster", "shuffled", "mixed-directions"), (256, 4096), (1, 16)
++    )
++    policies = [("off", 0, None)]
++    for budget in (1, 2):
++        policies.append(("fixed", budget, None))
++        policies.extend(("gate", budget, limit) for limit in (1, 2, 4))
++    rows = []
++    for scene, order, cache, interval in settings:
++        for policy, budget, limit in policies:
++            env = dict(os.environ, VX_RTU_STATS="1", VX_RTU_TTP=str(int(policy != "off")),
++                       VX_RTU_TTP_BUDGET=str(budget or 1))
++            env.pop("VX_RTU_TTP_OCC_LIMIT", None)
++            if limit is not None:
++                env["VX_RTU_TTP_OCC_LIMIT"] = str(limit)
++            result = subprocess.run([executable, scene, order, str(cache), str(interval)],
++                                    env=env, text=True, capture_output=True)
++            if result.returncode:
++                raise RuntimeError(f"{scene}/{order}/{cache}/{interval}/{policy}/{budget}/{limit}: {result.stderr[-1500:]}")
++            counters = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", result.stdout + result.stderr)}
++            assert counters["checked"] == counters["hits"] + counters["misses"] == 256
++            assert counters["hits"] == counters["rays_hit"] and counters["misses"] == counters["rays_miss"]
++            assert counters["obs_prefetches"] == counters.get("ttp_issued", 0)
++            if policy != "off":
++                assert counters["ttp_budget"] == budget and counters["ttp_occ_limit"] == (limit or 0)
++            assert counters["wait_ticks"] == counters["ctx_bound_ticks"] - counters["ctx_active_ticks"]
++            row = dict(scene=scene, order=order, cache_bytes=cache, line_interval=interval,
++                       policy=policy, pf_budget=budget, occ_limit=limit, **counters)
++            rows.append(row)
++    fields = dict.fromkeys(k for row in rows for k in row)
++    output.parent.mkdir(parents=True, exist_ok=True)
++    with output.open("w", newline="") as handle:
++        writer = csv.DictWriter(handle, fields, restval=0)
++        writer.writeheader()
++        writer.writerows(rows)
++    print(f"Saved {len(rows)} oracle-checked configurations to {output}")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("executable", type=Path)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    run(args.executable.resolve(), args.output)
+diff --git a/sim/simx/mem/cache.cpp b/sim/simx/mem/cache.cpp
+index c9128b0804e24d4f035c044159ad5d12614b0a4e..4601ca72488c091c6f86284fc43b3f50c0d5235e 100644
+--- a/sim/simx/mem/cache.cpp
++++ b/sim/simx/mem/cache.cpp
+@@ -1435,6 +1435,8 @@ private:
+       }
+ 
+       // Repurpose the victim way for the new line: all sectors invalid.
++      if (victim_line.any_valid())
++        ++perf_stats_.fill_replacements;
+       victim_line.reset();
+       victim_line.tag = addr_tag;
+       // Only a new line advances the FIFO pointer; a sector refill keeps it.
+diff --git a/sim/simx/mem/cache.h b/sim/simx/mem/cache.h
+index dbd6e55e5c998f32ca0336b9b3517bfc11f45b88..58117a8042a88d1476b635c7e87d432c1f7628cd 100644
+--- a/sim/simx/mem/cache.h
++++ b/sim/simx/mem/cache.h
+@@ -64,6 +64,7 @@ public:
+ 		uint64_t read_misses = 0;
+ 		uint64_t write_misses = 0;
+ 		uint64_t evictions = 0;
++		uint64_t fill_replacements = 0;
+ 		uint64_t bank_stalls = 0;
+ 		uint64_t mshr_stalls = 0;
+ 		uint64_t mem_latency = 0;
+@@ -74,6 +75,7 @@ public:
+ 			this->read_misses += rhs.read_misses;
+ 			this->write_misses += rhs.write_misses;
+ 			this->evictions += rhs.evictions;
++			this->fill_replacements += rhs.fill_replacements;
+ 			this->bank_stalls += rhs.bank_stalls;
+ 			this->mshr_stalls += rhs.mshr_stalls;
+ 			this->mem_latency += rhs.mem_latency;
+@@ -117,4 +119,4 @@ private:
+ 	friend class SimObject<Cache>;
+ };
+ 
+-}
+\ No newline at end of file
++}
+diff --git a/sim/simx/rtu/rtu_core.cpp b/sim/simx/rtu/rtu_core.cpp
+index 9b9c8d3a77b5505163d11f00b4c3c12789a05210..bfa148a4da357dd85c083b732fc8c696d264300d 100644
+--- a/sim/simx/rtu/rtu_core.cpp
++++ b/sim/simx/rtu/rtu_core.cpp
+@@ -251,10 +251,20 @@ public:
+     if (env == nullptr || env[0] == '\0') return;
+     
+     if (ttp_enabled_) {
+-      std::fprintf(stderr, "[rtu-stats] ttp_issued=%llu ttp_completed=%llu\n",
++      std::fprintf(stderr, "[rtu-stats] ttp_issued=%llu ttp_completed=%llu "
++                   "ttp_budget=%u ttp_occ_limit=%u ttp_pressure_deferrals=%llu\n",
+                    (unsigned long long)mem_engine_.prefetches_issued(),
+-                   (unsigned long long)mem_engine_.prefetches_completed());
++                   (unsigned long long)mem_engine_.prefetches_completed(),
++                   mem_engine_.prefetch_budget(), mem_engine_.occupancy_limit(),
++                   (unsigned long long)mem_engine_.pressure_deferrals());
++      std::fprintf(stderr, "[rtu-stats] pf_demand_before_response=%llu pf_demand_after_response=%llu\n",
++                   (unsigned long long)mem_engine_.demand_before_response(),
++                   (unsigned long long)mem_engine_.demand_after_response());
+     }
++    std::fprintf(stderr, "[rtu-stats] peak_rtu_mshr=%llu outstanding_entry_ticks=%llu queued_candidate_ticks=%llu\n",
++                 (unsigned long long)mem_engine_.peak_outstanding(),
++                 (unsigned long long)mem_engine_.outstanding_entry_ticks(),
++                 (unsigned long long)mem_engine_.queued_candidate_ticks());
+ 
+     const auto& p = perf_stats_;
+     std::fprintf(stderr,
+@@ -755,6 +765,7 @@ public:
+     }
+     if (busy) {
+       ++perf_stats_.rtu_busy_ticks;
++      mem_engine_.sample_busy_tick();
+     }
+     uint32_t bound = 0, active = 0;
+     for (const auto& cx : contexts_) {
+diff --git a/sim/simx/rtu/rtu_memory.cpp b/sim/simx/rtu/rtu_memory.cpp
+index a46e5c48ba9056c03e0b38d8396a1935ece4c8b2..1c849f6a0ed2f2912daa4d2cc78f5eba3b0d35ac 100644
+--- a/sim/simx/rtu/rtu_memory.cpp
++++ b/sim/simx/rtu/rtu_memory.cpp
+@@ -15,32 +15,53 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <charconv>
++#include <cstdlib>
+ #include <cstring>
++#include <stdexcept>
++#include <string>
+ 
+ #include "rtu_types.h"   // Context, CtxState, PerfStats
+ 
+ namespace vortex { namespace rtu {
+ 
+ namespace {
+-// Every fetch takes an entry and never gains a second waiter. Sized to the
+-// context array: each context has at most one fetch outstanding, so the table
+-// can never fill and so can never cap memory-level parallelism.
++// Demand contexts and speculative reads share one table.
+ constexpr uint32_t kMshrEntries = VX_CFG_RTU_NUM_CTX;
++
++uint32_t read_limit(const char* name, uint32_t fallback) {
++  const char* value = std::getenv(name);
++  if (value == nullptr || *value == '\0') return fallback;
++  const char* end = value + std::strlen(value);
++  uint32_t limit = 0;
++  auto parsed = std::from_chars(value, end, limit);
++  if (parsed.ec != std::errc{} || parsed.ptr != end || limit == 0)
++    throw std::invalid_argument(std::string(name) + " requires a positive integer");
++  return limit;
++}
+ }  // namespace
+ 
++MemoryEngine::MemoryEngine(std::vector<Context>& contexts,
++                           std::vector<SimChannel<MemReq>>& dcache_req,
++                           std::vector<SimChannel<MemRsp>>& dcache_rsp,
++                           PerfStats& perf)
++    : contexts_(contexts), dcache_req_(dcache_req), dcache_rsp_(dcache_rsp),
++      perf_(perf), prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
++      occupancy_limit_(read_limit("VX_RTU_TTP_OCC_LIMIT", 0)),
++      track_reuse_(std::getenv("VX_RTU_STATS") != nullptr) {}
++
+ void MemoryEngine::reset() {
+   mshr_.assign(kMshrEntries, Mshr{});
+   pending_.clear();
+ 
+-  // reset the prefetch queue and flag
+   prefetch_queue_.clear();
+-  prefetch_pending_ = false;
++  prefetch_pending_ = 0;
++  completed_without_demand_.clear();
+ 
+   next_tag_ = 0;
+   rr_ctx_   = 0;
+ }
+ 
+-// This function adds a prefetch to the queue.
+ void MemoryEngine::enqueue_prefetch(uint64_t addr) {
+   constexpr size_t kQueueDepth = 16;
+   if (prefetch_queue_.size() == kQueueDepth) return;
+@@ -67,7 +88,11 @@ void MemoryEngine::issue_memory() {
+       if (contexts_[idx].state == CtxState::REQ) { leader = idx; break; }
+     }
+     const bool prefetch = leader == nctx;
+-    if (prefetch && (prefetch_pending_ || prefetch_queue_.empty())) break;
++    if (prefetch && (prefetch_pending_ >= prefetch_budget_ || prefetch_queue_.empty())) break;
++    if (prefetch && occupancy_limit_ != 0 && pending_.size() >= occupancy_limit_) {
++      ++pressure_deferrals_;
++      break;
++    }
+     const uint64_t addr = prefetch ? prefetch_queue_.front()
+                                    : contexts_[leader].req_addr;
+     if (!prefetch) rr_ctx_ = (leader + 1) % nctx;
+@@ -87,12 +112,27 @@ void MemoryEngine::issue_memory() {
+ 
+     Mshr& e = mshr_[eidx];
+     e.valid = true;
++    e.observed_demand = false;
+     e.addr  = addr;
+     assert(e.waiters.empty());
+     if (!prefetch) e.waiters.push_back(leader);
++    if (track_reuse_) {
++      // Credit each prefetch at most once, until a newer prefetch of the same line.
++      bool completed = completed_without_demand_.erase(addr) != 0;
++      if (!prefetch) {
++        if (completed) ++demand_after_response_;
++        for (auto& other : mshr_) {
++          if (other.valid && other.waiters.empty() && other.addr == addr && !other.observed_demand) {
++            other.observed_demand = true;
++            ++demand_before_response_;
++          }
++        }
++      }
++    }
+ 
+     uint32_t tag = next_tag_++;
+     pending_[tag] = eidx;
++    peak_outstanding_ = std::max<uint64_t>(peak_outstanding_, pending_.size());
+ 
+     MemReq m;
+     m.addr    = addr;
+@@ -102,12 +142,10 @@ void MemoryEngine::issue_memory() {
+     m.uuid    = 0;
+     port.send(m);
+ 
+-    // track issued prefetches separatedly and move only the context that issued
+-    // a demand request into WAIT
+     auto queued = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr);
+     if (queued != prefetch_queue_.end()) prefetch_queue_.erase(queued);
+     if (prefetch) {
+-      prefetch_pending_ = true;
++      ++prefetch_pending_;
+       ++prefetches_issued_;
+     } else {
+       contexts_[leader].state = CtxState::WAIT;
+@@ -133,11 +171,12 @@ void MemoryEngine::drain_mem_rsp() {
+     Mshr& e = mshr_.at(it->second);
+     pending_.erase(it);
+ 
+-    // count the prefetch response and clear the in-flight flag without waking
+-    // a traversal context
+     if (e.waiters.empty()) {
+-      prefetch_pending_ = false;
++      assert(prefetch_pending_ != 0);
++      --prefetch_pending_;
+       ++prefetches_completed_;
++      if (track_reuse_ && !e.observed_demand)
++        completed_without_demand_.insert(e.addr);
+     }
+     
+     for (uint32_t c : e.waiters) {
+diff --git a/sim/simx/rtu/rtu_memory.h b/sim/simx/rtu/rtu_memory.h
+index 724faf3c735068c513741092e9b38ac217e0d6b0..9b8afe4b344da3f93be2f6a9fe198b2f7b000050 100644
+--- a/sim/simx/rtu/rtu_memory.h
++++ b/sim/simx/rtu/rtu_memory.h
+@@ -31,6 +31,7 @@
+ #include <cstdint>
+ #include <deque>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ 
+ #include "types.h"            // MemReq, MemRsp, SimChannel
+@@ -45,15 +46,25 @@ public:
+   MemoryEngine(std::vector<Context>& contexts,
+                std::vector<SimChannel<MemReq>>& dcache_req,
+                std::vector<SimChannel<MemRsp>>& dcache_rsp,
+-               PerfStats& perf)
+-    : contexts_(contexts), dcache_req_(dcache_req), dcache_rsp_(dcache_rsp),
+-      perf_(perf) {}
++               PerfStats& perf);
+ 
+   void reset();
+   
+   void enqueue_prefetch(uint64_t addr);
+   uint64_t prefetches_issued() const { return prefetches_issued_; }
+   uint64_t prefetches_completed() const { return prefetches_completed_; }
++  uint64_t pressure_deferrals() const { return pressure_deferrals_; }
++  uint64_t peak_outstanding() const { return peak_outstanding_; }
++  uint32_t prefetch_budget() const { return prefetch_budget_; }
++  uint32_t occupancy_limit() const { return occupancy_limit_; }
++  uint64_t demand_before_response() const { return demand_before_response_; }
++  uint64_t demand_after_response() const { return demand_after_response_; }
++  uint64_t outstanding_entry_ticks() const { return outstanding_entry_ticks_; }
++  uint64_t queued_candidate_ticks() const { return queued_candidate_ticks_; }
++  void sample_busy_tick() {
++    outstanding_entry_ticks_ += pending_.size();
++    queued_candidate_ticks_ += prefetch_queue_.size();
++  }
+ 
+   // SELECT -> MSHR -> issue. At most one distinct line leaves the RTU
+   // per port per tick.
+@@ -67,6 +78,7 @@ private:
+   // coalescing, always the single context that requested it.
+   struct Mshr {
+     bool     valid = false;
++    bool     observed_demand = false;
+     uint64_t addr  = 0;
+     std::vector<uint32_t> waiters;
+   };
+@@ -85,9 +97,19 @@ private:
+   uint32_t next_tag_ = 0;
+   uint32_t rr_ctx_   = 0;   // SELECT rotation
+ 
+-  bool prefetch_pending_ = false;
++  const uint32_t prefetch_budget_;
++  const uint32_t occupancy_limit_;
++  uint32_t prefetch_pending_ = 0;
++  uint64_t pressure_deferrals_ = 0;
++  uint64_t peak_outstanding_ = 0;
+   uint64_t prefetches_issued_ = 0;
+   uint64_t prefetches_completed_ = 0;
++  const bool track_reuse_;
++  std::unordered_set<uint64_t> completed_without_demand_;
++  uint64_t demand_before_response_ = 0;
++  uint64_t demand_after_response_ = 0;
++  uint64_t outstanding_entry_ticks_ = 0;
++  uint64_t queued_candidate_ticks_ = 0;
+ };
+ 
+ }}  // namespace vortex::rtu
+diff --git a/sim/simx/socket.cpp b/sim/simx/socket.cpp
+index 74db221def4912cdb0cfcfc3742fd3d1fd64fa1e..28527e406a3dfb3056dc799f146ce8349f62c8a8 100644
+--- a/sim/simx/socket.cpp
++++ b/sim/simx/socket.cpp
+@@ -12,6 +12,8 @@
+ // limitations under the License.
+ 
+ #include "socket.h"
++#include <cstdio>
++#include <cstdlib>
+ #include "cache_cluster.h"
+ #include "core.h"
+ #include "cluster.h"
+@@ -581,6 +583,14 @@ Socket::Socket(const SimContext& ctx,
+ {}
+ 
+ Socket::~Socket() {
++#ifdef VX_CFG_EXT_RTU_ENABLE
++  const char* stats = std::getenv("VX_RTU_STATS");
++  if (stats != nullptr && *stats) {
++    const auto p = impl_->perf_stats();
++    std::fprintf(stderr, "[rtu-stats] rtcache_fill_replacements=%llu\n",
++                 (unsigned long long)p.rtcache.fill_replacements);
++  }
++#endif
+   delete impl_;
+ }
+ 
+diff --git a/tests/raytracing/rt_raycast/common.h b/tests/raytracing/rt_raycast/common.h
+index 76d4be96d9d05356250dfcb844991390d7fbf1c9..2b3dabce8dff5397fe55673fe4394dc02c9a668d 100644
+--- a/tests/raytracing/rt_raycast/common.h
++++ b/tests/raytracing/rt_raycast/common.h
+@@ -84,7 +84,7 @@ typedef struct {
+   uint64_t scene_addr;     // CW-BVH4 scene buffer
+   uint64_t shade_addr;     // tri_shade_t[num_tris]
+   uint32_t num_tris;
+-  uint32_t pad0;
++  uint32_t row_stride;
+   vec3  camera_pos;
+   vec3  camera_forward;
+   vec3  camera_right;
+diff --git a/tests/raytracing/rt_raycast/kernel.cpp b/tests/raytracing/rt_raycast/kernel.cpp
+index 0ffc6baf7dec179f76cc290bceadcf3984be799e..c1d561b18bb653da37eb35bb518a023897114566 100644
+--- a/tests/raytracing/rt_raycast/kernel.cpp
++++ b/tests/raytracing/rt_raycast/kernel.cpp
+@@ -43,6 +43,10 @@ __kernel void kernel_main(kernel_arg_t* arg) {
+   uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
+   uint32_t y = blockIdx.y;
+   if (x >= arg->dst_width || y >= arg->dst_height) return;
++  if (arg->row_stride) {
++    // Each column rotates independently, so every pixel is still rendered once.
++    y = (y + uint64_t(x) * arg->row_stride) % arg->dst_height;
++  }
+ 
+   // Perspective primary ray (same framing as regression/raycast).
+   float x_ndc = (x + 0.5f) / arg->dst_width  - 0.5f;
+diff --git a/tests/raytracing/rt_raycast/main.cpp b/tests/raytracing/rt_raycast/main.cpp
+index ec7a0bbc4dd679378e6b5f002d353dc83efe57c0..98287a57dc4a9708cb697e378b65cfd25a4b22fe 100644
+--- a/tests/raytracing/rt_raycast/main.cpp
++++ b/tests/raytracing/rt_raycast/main.cpp
+@@ -336,12 +336,14 @@ static void write_ppm(const std::string& path, const std::vector<uint32_t>& img,
+ int main(int argc, char** argv) {
+   std::string obj = std::string(ASSETS_PATHS) + "/sphere.obj";
+   uint32_t W = 32, H = 24;
++  uint32_t row_stride = 0;
+   std::string out = "output.ppm";
+   for (int i = 1; i < argc; ++i) {
+     std::string a = argv[i];
+     if (a == "-m" && i+1 < argc) obj = argv[++i];
+     else if (a == "-w" && i+1 < argc) W = std::stoi(argv[++i]);
+     else if (a == "-h" && i+1 < argc) H = std::stoi(argv[++i]);
++    else if (a == "--row-stride" && i+1 < argc) row_stride = std::stoul(argv[++i]);
+     else if (a == "-o" && i+1 < argc) out = argv[++i];
+   }
+ 
+@@ -378,6 +380,7 @@ int main(int argc, char** argv) {
+ 
+   kernel_arg_t arg = {};
+   arg.dst_width = W; arg.dst_height = H; arg.num_tris = (uint32_t)tris.size();
++  arg.row_stride = H ? row_stride % H : 0;
+   vec3 view_dir = v3norm(v3(0.4f, 0.35f, 1.0f));
+   arg.camera_pos = v3add(center, v3scale(view_dir, 2.6f * radius));
+   arg.camera_forward = v3norm(v3sub(center, arg.camera_pos));

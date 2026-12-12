@@ -1,0 +1,11 @@
+Whole GPU gated (-DVX_CFG_EXT_RTU_ENABLE -DVX_CFG_RTU_BVH_WIDTH=4 -DVX_CFG_RTCACHE_SIZE=4096 -DVX_CFG_RTU_TTP_ENABLE -DVX_CFG_RTU_TTP_THRESHOLD=2), cone, 8x8, row-stride 0
+loaded /home/lhr/cs254a-experiments/checkpoint-rtl-OeJB36/vortex/tests/regression/raycast/assets/cone.obj: 62 triangles
+CW-BVH4: 83 nodes, 4832 bytes
+CONFIGS: num_threads=4, num_warps=4, num_cores=1, num_clusters=1, socket_size=1, local_mem_base=0xfffc0000, num_barriers=8
+render 8x8 on RTU
+compare: maxdiff=0 mismatched=0/64 (0%)
+wrote cone.ppm and reference.ppm
+PERF: instrs=3696, cycles=36039, IPC=0.103
+PASSED!
+b6fa1aae9b056fe2dd37ef1b22cbe011ee198bccdcb127d6e4279f20dbd18540  cone.ppm
+b6fa1aae9b056fe2dd37ef1b22cbe011ee198bccdcb127d6e4279f20dbd18540  reference.ppm

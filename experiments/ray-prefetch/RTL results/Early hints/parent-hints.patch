@@ -1,0 +1,48 @@
+--- a/hw/rtl/rtu/VX_rtu_scheduler.sv
++++ b/hw/rtl/rtu/VX_rtu_scheduler.sv
+@@ -1953,6 +1953,34 @@
+         wire [SLOT_W-1:0] pop_slot = SLOT_W'(32'(sel_q) / NUM_LANES);
+         wire [ADDRW-1:0] pushed_addr = slot_scene[pop_slot] + ADDRW'(stk_wdata_r[31:0]);
+         `UNUSED_VAR (pushed_addr[RTU_LINE_SEL_BITS-1:0])
++        wire stack_hint_valid;
++        wire [ADDRW-RTU_LINE_SEL_BITS-1:0] stack_hint_line;
++`ifdef VX_CFG_RTU_EARLY_HINT
++        // The parent is fully assembled at CS_FEED. Offer the first two
++        // physical child slots as their box tests enter the PE, without using
++        // intersection outcomes. Register the hint on its own optional path.
++        wire [31:0] child_offset = node.child_off[feed_ci] & RTU_CHILD_OFF_MASK;
++        wire [ADDRW-1:0] child_addr = slot_scene[pop_slot] + ADDRW'(child_offset);
++        reg parent_hint_valid;
++        reg [ADDRW-RTU_LINE_SEL_BITS-1:0] parent_hint_line;
++        always_ff @(posedge clk) begin
++            if (reset) begin
++                parent_hint_valid <= 1'b0;
++            end else begin
++                parent_hint_valid <= box_feed && (word_q.feed_idx < RTU_CHILD_BITS'(2))
++                                  && (node.child_off[feed_ci] != 32'd0);
++                if (box_feed)
++                    parent_hint_line <= child_addr[ADDRW-1:RTU_LINE_SEL_BITS];
++            end
++        end
++        // Both producers are best-effort. Preserve an existing stack hint if
++        // they coincide; the issue controller still gives every demand priority.
++        assign candidate_valid = stack_hint_valid || parent_hint_valid;
++        assign candidate_line  = stack_hint_valid ? stack_hint_line : parent_hint_line;
++`else
++        assign candidate_valid = stack_hint_valid;
++        assign candidate_line  = stack_hint_line;
++`endif
+         VX_rtu_prefetch_walk #(
+             .NUM_CTX (NUM_CTX),
+             .DEPTH   (RTU_STACK_DEPTH),
+@@ -1967,8 +1995,8 @@
+             .depth_before    (sp_q),
+             .floor_depth     (word_x.in_blas ? word_x.blas_floor : '0),
+             .pushed_line     (pushed_addr[ADDRW-1:RTU_LINE_SEL_BITS]),
+-            .candidate_valid (candidate_valid),
+-            .candidate_line  (candidate_line)
++            .candidate_valid (stack_hint_valid),
++            .candidate_line  (stack_hint_line)
+         );
+     end else begin : g_flat_ttp
+         assign candidate_valid = 1'b0;

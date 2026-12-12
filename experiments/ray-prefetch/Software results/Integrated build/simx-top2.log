@@ -1,0 +1,8 @@
+loaded /home/lhr/cs254a-experiments/submission-check-N1x3Hz/source/tests/regression/raycast/assets/cube.obj: 12 triangles
+CW-BVH4: 17 nodes, 1128 bytes
+render 32x24 on RTU
+compare: maxdiff=0 mismatched=0/768 (0%)
+wrote output.ppm and reference.ppm
+PERF: rtu: rays=768, hits=210 (rate=27%), box_tests=5598 (7.3/ray), tri_tests=558 (0.7/ray), callbacks=0, busy=77135 (util=53%); rtcache: reqs=970 (1.3/ray), miss=78 (hit=92%)
+PERF: instrs=39714, cycles=146738, IPC=0.271
+PASSED!

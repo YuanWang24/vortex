@@ -1,0 +1,4 @@
+scene,layout,order,cycles,base_cycles,speedup,rt_requests,base_requests,rt_misses,base_misses,scene_bytes,base_bytes,box_tests,tri_tests,busy_cycles,base_busy_cycles
+cube,packed,raster,154863,154863,1.0,1838,1838,37,37,1008,1008,5198,520,79023,79023
+cube,packed,tile,147499,154863,1.0499257622085574,1843,1838,41,37,1008,1008,5198,520,79021,79023
+cube,top2,tile,146118,154863,1.0598488892538906,2020,1838,113,37,1128,1008,5198,520,76071,79023

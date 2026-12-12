@@ -1,0 +1,9 @@
+loaded /home/lhr/cs254a-experiments/rtl-raycast-BZgQjP/vortex/tests/regression/raycast/assets/cube.obj: 12 triangles
+CW-BVH4: 17 nodes, 1008 bytes
+CONFIGS: num_threads=4, num_warps=4, num_cores=1, num_clusters=1, socket_size=1, local_mem_base=0xfffc0000, num_barriers=8
+render 1x1 on RTU
+compare: maxdiff=0 mismatched=0/1 (0%)
+wrote output.ppm and reference.ppm
+PERF: rtu: rays=1, hits=1 (rate=100%), box_tests=16 (16.0/ray), tri_tests=2 (2.0/ray), callbacks=0, busy=1026 (util=21%); rtcache: reqs=21 (21.0/ray), miss=14 (hit=33%)
+PERF: instrs=281, cycles=4783, IPC=0.059
+PASSED!

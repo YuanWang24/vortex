@@ -1,0 +1,9 @@
+scene,row_stride,reads_per_pixel,placement,policy,observer,archived_cycles,repeat_cycles,instructions,sha256,shader_mismatches,max_rgb_difference,overlap_both_ticks
+cone,0,4,after-wait,fixed,disabled,278643,278643,52431,6601a47d7bc739a8fdb5198c40421318d1eea7558987fda1b8cfab27ad6b24f7,0,0,
+cone,0,4,after-wait,fixed,enabled,278643,278643,52431,6601a47d7bc739a8fdb5198c40421318d1eea7558987fda1b8cfab27ad6b24f7,0,0,3155
+cone,0,4,after-wait,gate,disabled,278460,278460,52431,6601a47d7bc739a8fdb5198c40421318d1eea7558987fda1b8cfab27ad6b24f7,0,0,
+cone,0,4,after-wait,gate,enabled,278460,278460,52431,6601a47d7bc739a8fdb5198c40421318d1eea7558987fda1b8cfab27ad6b24f7,0,0,3203
+cylinder,9,16,overlap,fixed,disabled,454532,454532,135044,f872b732babec3ffbb55e0774ef9138457a1fde9fd7ab838bc1d10c2cc404347,0,0,
+cylinder,9,16,overlap,fixed,enabled,454532,454532,135044,f872b732babec3ffbb55e0774ef9138457a1fde9fd7ab838bc1d10c2cc404347,0,0,32693
+cylinder,9,16,overlap,gate,disabled,454315,454315,135044,f872b732babec3ffbb55e0774ef9138457a1fde9fd7ab838bc1d10c2cc404347,0,0,
+cylinder,9,16,overlap,gate,enabled,454315,454315,135044,f872b732babec3ffbb55e0774ef9138457a1fde9fd7ab838bc1d10c2cc404347,0,0,33395

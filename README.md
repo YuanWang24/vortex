@@ -9,6 +9,10 @@ Vortex is a full-stack open-source RISC-V GPGPU. Vortex supports multiple **back
 ## Website
 Vortex news can be found on its [website](https://vortexgpgpu.github.io/index.html)
 
+## CS 254A ray-traversal prefetching study
+
+The team’s [implementation and experiment archive](experiments/ray-prefetch/README.md) covers stack and early-child prefetching, request admission, returned-line storage and software changes to BVH layout and pixel order.
+
 ## Citation
 ```
 @inproceedings{10.1145/3466752.3480128,

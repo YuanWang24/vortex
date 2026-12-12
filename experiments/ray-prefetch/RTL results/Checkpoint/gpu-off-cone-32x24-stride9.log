@@ -1,0 +1,16 @@
+Whole GPU off (-DVX_CFG_EXT_RTU_ENABLE -DVX_CFG_RTU_BVH_WIDTH=4 -DVX_CFG_RTCACHE_SIZE=4096), cone, 32x24, row-stride 9
+loaded /home/lhr/cs254a-experiments/checkpoint-rtl-OeJB36/vortex/tests/regression/raycast/assets/cone.obj: 62 triangles
+CW-BVH4: 83 nodes, 4832 bytes
+CONFIGS: num_threads=4, num_warps=4, num_cores=1, num_clusters=1, socket_size=1, local_mem_base=0xfffc0000, num_barriers=8
+render 32x24 on RTU
+[VXDRV] Warning: CP has not retired a command in 10s.
+[VXDRV]   Q_SEQNUM=26 target=27 CP_CTRL=0x00000001 CP_STATUS=0x00000001 Q_ERROR=0x00000000
+[VXDRV]   RING_BASE=0x00005804588ce2c0 HEAD_ADDR=0x00005804588de380 CMPL_ADDR=0x00005804588de480
+[VXDRV]   RING_SIZE_LOG2=16 Q_CONTROL=0x00000001 Q_TAIL=0x00000000000006c0
+[VXDRV]   The ring was accepted but nothing is executing. Set VORTEX_CP_POLL_TIMEOUT_S=<sec> to abort instead of spinning.
+compare: maxdiff=0 mismatched=0/768 (0%)
+wrote cone.ppm and reference.ppm
+PERF: instrs=98999, cycles=374856, IPC=0.264
+PASSED!
+6601a47d7bc739a8fdb5198c40421318d1eea7558987fda1b8cfab27ad6b24f7  cone.ppm
+6601a47d7bc739a8fdb5198c40421318d1eea7558987fda1b8cfab27ad6b24f7  reference.ppm

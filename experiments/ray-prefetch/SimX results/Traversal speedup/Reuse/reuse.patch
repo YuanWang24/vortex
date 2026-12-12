@@ -1,0 +1,230 @@
+--- a/sim/simx/rtu/rtu_memory.cpp
++++ b/sim/simx/rtu/rtu_memory.cpp
+@@ -18,6 +18,7 @@
+ #include <charconv>
+ #include <cstdlib>
+ #include <cstring>
++#include <cstdio>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -46,11 +47,19 @@
+                            std::vector<SimChannel<MemRsp>>& dcache_rsp,
+                            PerfStats& perf)
+     : contexts_(contexts), dcache_req_(dcache_req), dcache_rsp_(dcache_rsp),
+-      perf_(perf), prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
++      perf_(perf), resident_(read_limit("VX_RTU_REUSE_ENTRIES", 0)),
++      join_(std::getenv("VX_RTU_REUSE_JOIN") != nullptr),
++      pf_only_(std::getenv("VX_RTU_REUSE_PF_ONLY") != nullptr),
++      prefetch_budget_(read_limit("VX_RTU_TTP_BUDGET", 1)),
+       occupancy_limit_(read_limit("VX_RTU_TTP_OCC_LIMIT", 0)),
+       track_reuse_(std::getenv("VX_RTU_STATS") != nullptr) {}
+ 
+ void MemoryEngine::reset() {
++  // Acceleration structures are immutable during these single-dispatch runs.
++  // Drop all retained scene bytes when the simulator starts the next kernel.
++  std::fill(resident_.begin(), resident_.end(), Resident{});
++  lookup_ctx_ = UINT32_MAX;
++  fill_slot_ = 0;
+   mshr_.assign(kMshrEntries, Mshr{});
+   pending_.clear();
+ 
+@@ -64,6 +73,7 @@
+ 
+ void MemoryEngine::enqueue_prefetch(uint64_t addr) {
+   constexpr size_t kQueueDepth = 16;
++  if (resident(addr)) return;
+   if (prefetch_queue_.size() == kQueueDepth) return;
+   if (std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr)
+       != prefetch_queue_.end()) return;
+@@ -73,20 +83,44 @@
+   prefetch_queue_.push_back(addr);
+ }
+ 
++MemoryEngine::Resident* MemoryEngine::resident(uint64_t addr) {
++  for (auto& entry : resident_)
++    if (entry.valid && entry.addr == addr) return &entry;
++  return nullptr;
++}
++
++uint32_t MemoryEngine::select_demand() const {
++  const uint32_t nctx = uint32_t(contexts_.size());
++  for (uint32_t i = 0; i < nctx; ++i) {
++    uint32_t idx = (rr_ctx_ + i) % nctx;
++    if (contexts_[idx].state == CtxState::REQ) return idx;
++  }
++  return nctx;
++}
++
++void MemoryEngine::remove_candidate(uint64_t addr) {
++  auto queued = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr);
++  if (queued != prefetch_queue_.end()) prefetch_queue_.erase(queued);
++}
++
++void MemoryEngine::print_reuse_stats() const {
++  std::fprintf(stderr, "[rtu-reuse] entries=%zu join_enabled=%u pf_only=%u reuse_hits=%llu joins=%llu speculative_joins=%llu\n",
++               resident_.size(), unsigned(join_), unsigned(pf_only_), (unsigned long long)reuse_hits_,
++               (unsigned long long)joins_, (unsigned long long)speculative_joins_);
++}
++
+ void MemoryEngine::issue_memory() {
+   if (mshr_.empty()) mshr_.assign(kMshrEntries, Mshr{});
+   const uint32_t nctx = uint32_t(contexts_.size());
+   bool issued_this_tick = false;
++  const bool lookup = !resident_.empty() || join_;
+ 
+   for (auto& port : dcache_req_) {
+     if (port.full()) continue;
+ 
+     // SELECT — round-robin so a context that keeps losing eventually wins.
+-    uint32_t leader = nctx;
+-    for (uint32_t i = 0; i < nctx; ++i) {
+-      uint32_t idx = (rr_ctx_ + i) % nctx;
+-      if (contexts_[idx].state == CtxState::REQ) { leader = idx; break; }
+-    }
++    const uint32_t leader = lookup ? std::min(lookup_ctx_, nctx) : select_demand();
++    if (lookup && leader == nctx && select_demand() != nctx) break;
+     const bool prefetch = leader == nctx;
+     if (prefetch && (prefetch_pending_ >= prefetch_budget_ || prefetch_queue_.empty())) break;
+     if (prefetch && occupancy_limit_ != 0 && pending_.size() >= occupancy_limit_) {
+@@ -96,6 +130,36 @@
+     const uint64_t addr = prefetch ? prefetch_queue_.front()
+                                    : contexts_[leader].req_addr;
+     if (!prefetch) rr_ctx_ = (leader + 1) % nctx;
++    if (lookup && !prefetch) {
++      auto& cx = contexts_[leader];
++      if (auto* entry = resident(addr)) {
++        cx.lines[addr] = entry->data;
++        cx.state = CtxState::PROBE;
++        ++reuse_hits_;
++        if (track_reuse_ && completed_without_demand_.erase(addr))
++          ++demand_after_response_;
++        remove_candidate(addr);
++        break;
++      }
++      if (join_) {
++        auto entry = std::find_if(mshr_.begin(), mshr_.end(), [&](const Mshr& e) {
++          return e.valid && e.addr == addr && (!pf_only_ || e.speculative);
++        });
++        if (entry != mshr_.end()) {
++          assert(entry->waiters.size() < nctx);
++          entry->waiters.push_back(leader);
++          cx.state = CtxState::WAIT;
++          ++joins_;
++          if (entry->speculative) {
++            ++speculative_joins_;
++            if (track_reuse_ && !entry->observed_demand) ++demand_before_response_;
++            entry->observed_demand = true;
++          }
++          remove_candidate(addr);
++          break;
++        }
++      }
++    }
+ 
+     // Allocate an entry and issue exactly one load for the whole group.
+     uint32_t eidx = kMshrEntries;
+@@ -112,6 +176,7 @@
+ 
+     Mshr& e = mshr_[eidx];
+     e.valid = true;
++    e.speculative = prefetch;
+     e.observed_demand = false;
+     e.addr  = addr;
+     assert(e.waiters.empty());
+@@ -142,8 +207,7 @@
+     m.uuid    = 0;
+     port.send(m);
+ 
+-    auto queued = std::find(prefetch_queue_.begin(), prefetch_queue_.end(), addr);
+-    if (queued != prefetch_queue_.end()) prefetch_queue_.erase(queued);
++    remove_candidate(addr);
+     if (prefetch) {
+       ++prefetch_pending_;
+       ++prefetches_issued_;
+@@ -152,8 +216,10 @@
+       ++perf_.mem_reads;
+     }
+     issued_this_tick = true;
+-  }
+-
++    if (lookup) break;
++  }
++
++  if (lookup) lookup_ctx_ = select_demand();
+   if (issued_this_tick) ++perf_.mem_issue_ticks;
+ }
+ 
+@@ -171,7 +237,17 @@
+     Mshr& e = mshr_.at(it->second);
+     pending_.erase(it);
+ 
+-    if (e.waiters.empty()) {
++    if (rsp.data && !resident_.empty() && (!pf_only_ || e.speculative)) {
++      auto* dest = resident(e.addr);
++      if (!dest) {
++        dest = &resident_[fill_slot_];
++        fill_slot_ = (fill_slot_ + 1) % resident_.size();
++      }
++      dest->valid = true;
++      dest->addr = e.addr;
++      dest->data = *rsp.data;
++    }
++    if (e.speculative) {
+       assert(prefetch_pending_ != 0);
+       --prefetch_pending_;
+       ++prefetches_completed_;
+--- a/sim/simx/rtu/rtu_memory.h
++++ b/sim/simx/rtu/rtu_memory.h
+@@ -57,6 +57,7 @@
+   uint64_t peak_outstanding() const { return peak_outstanding_; }
+   uint32_t prefetch_budget() const { return prefetch_budget_; }
+   uint32_t occupancy_limit() const { return occupancy_limit_; }
++  void print_reuse_stats() const;
+   uint64_t demand_before_response() const { return demand_before_response_; }
+   uint64_t demand_after_response() const { return demand_after_response_; }
+   uint64_t outstanding_entry_ticks() const { return outstanding_entry_ticks_; }
+@@ -78,10 +79,20 @@
+   // coalescing, always the single context that requested it.
+   struct Mshr {
+     bool     valid = false;
++    bool     speculative = false;
+     bool     observed_demand = false;
+     uint64_t addr  = 0;
+     std::vector<uint32_t> waiters;
+   };
++  struct Resident {
++    bool valid = false;
++    uint64_t addr = 0;
++    mem_block_t data{};
++  };
++
++  uint32_t select_demand() const;
++  Resident* resident(uint64_t addr);
++  void remove_candidate(uint64_t addr);
+ 
+   std::vector<Context>& contexts_;
+   std::vector<SimChannel<MemReq>>& dcache_req_;
+@@ -89,6 +100,12 @@
+   PerfStats& perf_;
+ 
+   std::vector<Mshr>  mshr_;
++  std::vector<Resident> resident_;
++  const bool join_;
++  const bool pf_only_;
++  uint32_t lookup_ctx_ = UINT32_MAX;
++  size_t fill_slot_ = 0;
++  uint64_t reuse_hits_ = 0, joins_ = 0, speculative_joins_ = 0;
+   // Tag -> MSHR index. The tag is what comes back on the response; with merging
+   // disabled each fetch still gets an entry, it just never gains a second
+   // waiter, so one code path serves both.
+--- a/sim/simx/rtu/rtu_core.cpp
++++ b/sim/simx/rtu/rtu_core.cpp
+@@ -249,6 +249,7 @@
+   ~Impl() {
+     const char* env = std::getenv("VX_RTU_STATS");
+     if (env == nullptr || env[0] == '\0') return;
++    mem_engine_.print_reuse_stats();
+     
+     if (ttp_enabled_) {
+       std::fprintf(stderr, "[rtu-stats] ttp_issued=%llu ttp_completed=%llu "
